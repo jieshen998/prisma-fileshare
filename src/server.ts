@@ -2350,18 +2350,18 @@ document.getElementById('ct-list').addEventListener('click', async function (e) 
 });
 // vCard 解析：支持多联系人、折行、FN/TEL/EMAIL/ORG/NOTE、转义字符
 function parseVCard(text) {
-  var unfolded = text.replace(/\r\n/g, '\n').replace(/\n[ \t]/g, '');
+  var unfolded = text.replace(/\\r\\n/g, '\\n').replace(/\\n[ \\t]/g, '');
   var cards = unfolded.split(/BEGIN:VCARD/i).slice(1);
   var out = [];
   cards.forEach(function (card) {
     var c = { name: '', phones: [], emails: [], org: '', note: '' };
     var nName = '';
-    card.split('\n').forEach(function (line) {
+    card.split('\\n').forEach(function (line) {
       var idx = line.indexOf(':');
       if (idx < 0) return;
       var key = line.slice(0, idx).split(';')[0].toUpperCase().trim();
       var val = line.slice(idx + 1).trim()
-        .replace(/\\n/gi, '\n').replace(/\\,/g, ',').replace(/\\;/g, ';').replace(/\\\\/g, '\\');
+        .replace(/\\\\n/gi, '\\n').replace(/\\\\,/g, ',').replace(/\\\\;/g, ';').replace(/\\\\\\\\/g, '\\\\');
       if (key === 'FN') c.name = val;
       else if (key === 'N') nName = val.split(';').filter(Boolean).join('');
       else if (key === 'TEL') { if (val) c.phones.push(val); }
