@@ -838,6 +838,72 @@ ${THEME_HEAD}
   .tile-name { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-soft); }
   .tile-sub { font-size: 11.5px; color: var(--faint2); margin: 3px 0 8px; }
   .tile-btns { display: flex; gap: 6px; }
+  /* MEGA 式卡片：··· 操作 + 长按多选 */
+  .tile, .row { position: relative; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+  .thumb img, .thumb video { -webkit-touch-callout: none; -webkit-user-drag: none; }
+  .tile-meta { display: flex; align-items: flex-end; gap: 2px; }
+  .tile-meta .tm { flex: 1; min-width: 0; }
+  .tile-sub { margin-bottom: 0 !important; }
+  .dots {
+    flex-shrink: 0; width: 34px; height: 28px; border: 0; background: transparent; cursor: pointer;
+    color: var(--faint); font-size: 17px; font-weight: 700; letter-spacing: 1px; border-radius: 9px; line-height: 1;
+  }
+  .dots:hover { background: var(--mini-hover-bg); color: var(--accent-text); }
+  .row .dots { width: 40px; height: 40px; font-size: 19px; }
+  .sel-check {
+    position: absolute; top: 7px; left: 7px; z-index: 3; width: 25px; height: 25px; border-radius: 50%;
+    border: 2px solid rgba(255,255,255,.95); background: rgba(10,18,32,.35); color: #fff;
+    display: none; align-items: center; justify-content: center; font-size: 14px; font-weight: 700;
+    box-shadow: 0 2px 8px rgba(0,0,0,.3); pointer-events: none;
+  }
+  body.selecting .sel-check { display: flex; }
+  .tile.selected, .row.selected { outline: 2.5px solid var(--accent-text); outline-offset: -2.5px; }
+  .tile.selected .sel-check, .row.selected .sel-check { background: var(--grad-tab); border-color: #fff; }
+  .row .sel-check { position: static; flex-shrink: 0; border-color: var(--border); background: var(--mini-bg); color: transparent; box-shadow: none; }
+  .row.selected .sel-check { color: #fff; }
+  body.selecting .star { display: none; }
+  #act-mask { position: fixed; inset: 0; background: rgba(8,14,26,.45); z-index: 64; opacity: 0; pointer-events: none; transition: opacity .22s; }
+  #act-mask.open { opacity: 1; pointer-events: auto; }
+  #act-sheet {
+    position: fixed; left: 50%; transform: translate(-50%, 24px); z-index: 65;
+    bottom: calc(16px + env(safe-area-inset-bottom));
+    width: min(440px, calc(100vw - 28px)); max-height: 82vh; overflow-y: auto;
+    background: var(--card); border-radius: 24px; padding: 12px 12px 14px;
+    box-shadow: 0 24px 60px rgba(8,14,26,.35);
+    opacity: 0; pointer-events: none; transition: all .24s cubic-bezier(.2,.9,.3,1.05);
+  }
+  #act-sheet.open { opacity: 1; pointer-events: auto; transform: translate(-50%, 0); }
+  #act-sheet .grab { width: 44px; height: 5px; border-radius: 99px; background: var(--border); margin: 2px auto 10px; }
+  .act-head { padding: 4px 12px 12px; border-bottom: 1px solid var(--border-soft); margin-bottom: 6px; }
+  .act-name { font-size: 15.5px; font-weight: 700; color: var(--text-strong); word-break: break-all; }
+  .act-sub { font-size: 12.5px; color: var(--faint); margin-top: 3px; }
+  .act-item {
+    display: flex; align-items: center; gap: 14px; width: 100%;
+    border: 0; background: transparent; cursor: pointer; text-align: left;
+    padding: 13px 12px; border-radius: 14px; font-size: 15px; color: var(--text);
+  }
+  .act-item:hover { background: var(--mini-hover-bg); }
+  .act-item .ai { width: 24px; text-align: center; font-size: 17px; flex-shrink: 0; }
+  .act-item.danger { color: #dc2626; }
+  #batch-bar {
+    position: fixed; left: 50%; transform: translate(-50%, 24px); z-index: 66;
+    bottom: calc(86px + env(safe-area-inset-bottom));
+    width: min(560px, calc(100vw - 20px));
+    background: var(--card); border: 1px solid var(--border); border-radius: 20px; padding: 10px 12px;
+    box-shadow: 0 20px 50px rgba(8,14,26,.35);
+    opacity: 0; pointer-events: none; transition: all .24s;
+  }
+  #batch-bar.open { opacity: 1; pointer-events: auto; transform: translate(-50%, 0); }
+  .batch-top { display: flex; align-items: center; gap: 10px; padding: 2px 4px 9px; }
+  .batch-top b { font-size: 14.5px; color: var(--text-strong); }
+  .batch-top button { border: 0; background: transparent; color: var(--accent-text); font-size: 13.5px; cursor: pointer; padding: 4px 2px; }
+  .batch-top .spacer { flex: 1; }
+  .batch-ops { display: flex; gap: 7px; }
+  .batch-ops button {
+    flex: 1; border: 1px solid var(--border-soft); background: var(--mini-bg); color: var(--text-soft);
+    border-radius: 12px; padding: 9px 0; font-size: 13px; cursor: pointer; white-space: nowrap;
+  }
+  .batch-ops button.danger { color: #dc2626; }
   .mini {
     flex: 1; border: 1px solid var(--border-soft); background: var(--mini-bg); border-radius: 9px; padding: 6px 0;
     font-size: 12px; cursor: pointer; color: var(--text-soft); text-align: center; text-decoration: none;
@@ -1331,6 +1397,14 @@ ${THEME_HEAD}
     <button type="button" id="pos-ok">上传</button>
   </div>
 </div>
+<div id="act-mask"></div>
+<div id="act-sheet"><div class="grab"></div><div id="act-body"></div></div>
+<div id="batch-bar">
+  <div class="batch-top"><b id="batch-count">已选 0 个</b><span class="spacer"></span>
+    <button type="button" id="batch-all">全选</button>
+    <button type="button" id="batch-cancel">取消</button></div>
+  <div class="batch-ops" id="batch-ops"></div>
+</div>
 <div id="toast"></div>
 <div id="viewer">
   <div class="v-bar">
@@ -1356,6 +1430,8 @@ var filter = 'all';
 var keyword = '';
 var viewList = [];
 var viewIdx = -1;
+var selectMode = false;
+var selected = {};
 
 function kind(f) {
   var ext = (f.name.split('.').pop() || '').toLowerCase();
@@ -1440,34 +1516,30 @@ function renderStats() {
     tc ? tc + ' 个文件 · ' + fmtSize(trashSize) : '空';
 }
 
+function selCls(f) { return (selectMode && selected[f.id]) ? ' selected' : ''; }
 function tileHtml(f) {
   var k = kind(f);
   var thumb;
   if (k === 'image') {
-    thumb = '<img loading="lazy" src="/view/' + f.id + '" alt="" onerror="this.outerHTML=\\'<div class=noimg>🖼️</div>\\'">';
+    thumb = '<img loading="lazy" draggable="false" src="/view/' + f.id + '" alt="" onerror="this.outerHTML=\\'<div class=noimg>🖼️</div>\\'">';
   } else {
     thumb = '<video preload="metadata" muted playsinline src="/view/' + f.id + '#t=0.1"></video><div class="play">▶</div>';
   }
-  return '<div class="tile"><div class="thumb" data-open="' + f.id + '">' + thumb +
+  return '<div class="tile' + selCls(f) + '" data-file="' + f.id + '"><div class="thumb" data-open="' + f.id + '">' + thumb +
+    '<span class="sel-check">✓</span>' +
     '<button type="button" class="star' + (f.fav ? ' on' : '') + '" data-fav="' + f.id + '" title="收藏">' + (f.fav ? '★' : '☆') + '</button></div>' +
-    '<div class="tile-meta"><div class="tile-name" title="' + esc(f.name) + '">' + esc(f.name) + '</div>' +
-    '<div class="tile-sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.created) + '</div>' +
-    '<div class="tile-btns"><button type="button" class="mini" data-save="' + f.id + '">保存到相册</button>' +
-    '<a class="mini" href="/download/' + f.id + '">下载</a>' +
-    '<button type="button" class="mini" data-move="' + f.id + '">移动</button>' +
-    '<button class="mini del" data-del="' + f.id + '">删除</button></div></div></div>';
+    '<div class="tile-meta"><div class="tm"><div class="tile-name" title="' + esc(f.name) + '">' + esc(f.name) + '</div>' +
+    '<div class="tile-sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.created) + '</div></div>' +
+    '<button type="button" class="dots" data-menu="' + f.id + '" title="操作">···</button></div></div>';
 }
 function rowHtml(f) {
-  var k = kind(f);
-  var openable = (k === 'audio' || k === 'pdf');
-  return '<div class="row"><div class="ico">' + icon(f) + '</div>' +
-    '<div class="meta"><div class="name" title="' + esc(f.name) + '">' + esc(f.name) + '</div>' +
+  var openable = (kind(f) === 'audio' || kind(f) === 'pdf');
+  return '<div class="row' + selCls(f) + '" data-file="' + f.id + '"><span class="sel-check">✓</span>' +
+    '<div class="ico"' + (openable ? ' data-open="' + f.id + '" style="cursor:pointer"' : '') + '>' + icon(f) + '</div>' +
+    '<div class="meta"' + (openable ? ' data-open="' + f.id + '" style="cursor:pointer"' : '') + '><div class="name" title="' + esc(f.name) + '">' + esc(f.name) + '</div>' +
     '<div class="sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.created) + '</div></div>' +
     '<button class="mini starbtn' + (f.fav ? ' on' : '') + '" data-fav="' + f.id + '">' + (f.fav ? '★' : '☆') + '</button>' +
-    (openable ? '<button class="mini" data-open="' + f.id + '">打开</button>' : '') +
-    '<a class="mini" href="/download/' + f.id + '">下载</a>' +
-    '<button class="mini" data-move="' + f.id + '">移动</button>' +
-    '<button class="mini del" data-del="' + f.id + '">删除</button></div>';
+    '<button type="button" class="dots" data-menu="' + f.id + '" title="操作">···</button></div>';
 }
 
 function render() {
@@ -1601,6 +1673,245 @@ document.getElementById('v-stage').addEventListener('touchend', function (e) {
   touchX = null;
   if (Math.abs(dx) > 60) step(dx < 0 ? 1 : -1);
 }, { passive: true });
+
+
+// ---------- MEGA 式 ··· 操作面板 + 长按多选 ----------
+var actFile = null;
+function fileById(id) { return FILES.find(function (x) { return x.id === id; }); }
+function openActionSheet(f) {
+  actFile = f;
+  var k = kind(f);
+  var fo = f.folder && folderById(f.folder);
+  var items = [];
+  function item(act, ico, label, danger) {
+    items.push('<button type="button" class="act-item' + (danger ? ' danger' : '') + '" data-act="' + act + '"><span class="ai">' + ico + '</span>' + label + '</button>');
+  }
+  item('info', 'ℹ️', '详细信息');
+  item('select', '☑️', '选择');
+  if (f.deleted) {
+    item('restore', '↩️', '恢复到云盘');
+    item('download', '⬇️', '下载');
+    item('purge', '🗑️', '彻底删除', true);
+  } else {
+    item('fav', f.fav ? '★' : '☆', f.fav ? '取消收藏' : '收藏');
+    if (k === 'image' || k === 'video') item('save', '🖼️', '保存到相册');
+    item('download', '⬇️', '下载');
+    item('rename', '✏️', '重命名');
+    item('move', '↔️', '移动');
+    item('delete', '🗑️', '移至回收站', true);
+  }
+  document.getElementById('act-body').innerHTML =
+    '<div class="act-head"><div class="act-name">' + esc(f.name) + '</div>' +
+    '<div class="act-sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.created) + (fo ? ' · 在「' + esc(fo.name) + '」' : '') + '</div></div>' +
+    items.join('');
+  document.getElementById('act-mask').classList.add('open');
+  document.getElementById('act-sheet').classList.add('open');
+}
+function closeActionSheet() {
+  document.getElementById('act-mask').classList.remove('open');
+  document.getElementById('act-sheet').classList.remove('open');
+  actFile = null;
+}
+document.getElementById('act-mask').addEventListener('click', closeActionSheet);
+async function renameFileFlow(f) {
+  var name = prompt('重命名文件', f.name);
+  if (name === null) return;
+  name = name.trim();
+  if (!name) { toast('文件名不能为空'); return; }
+  if (name === f.name) return;
+  try {
+    await folderApi('/rename', { fileId: f.id, name: name });
+    f.name = name;
+    renderAll();
+    toast('已重命名');
+  } catch (e) { toast(e.message); }
+}
+document.getElementById('act-body').addEventListener('click', function (e) {
+  var btn = e.target.closest('[data-act]');
+  if (!btn || !actFile) return;
+  var f = actFile, act = btn.dataset.act;
+  closeActionSheet();
+  if (act === 'info') {
+    var fo = f.folder && folderById(f.folder);
+    alert('名称：' + f.name + '\\n大小：' + fmtSize(f.size) + '\\n类型：' + (f.mime || kind(f)) +
+      '\\n上传：' + fmtDate(f.created) + '\\n位置：' + (fo ? fo.name : '根目录') +
+      (f.deleted ? '\\n状态：在回收站（' + fmtDate(f.deleted) + ' 删除）' : '') +
+      (f.fav ? '\\n⭐ 已收藏' : ''));
+  }
+  else if (act === 'select') enterSelect(f.id);
+  else if (act === 'fav') toggleFav(f);
+  else if (act === 'save') saveToPhotos(f);
+  else if (act === 'download') {
+    var a = document.createElement('a');
+    a.href = '/download/' + f.id; a.download = f.name;
+    document.body.appendChild(a); a.click(); a.remove();
+  }
+  else if (act === 'rename') renameFileFlow(f);
+  else if (act === 'move') openPosSheet('move', null, f);
+  else if (act === 'delete') deleteFile(f, false);
+  else if (act === 'restore') restoreFile(f);
+  else if (act === 'purge') purgeFile(f, false);
+});
+
+// ---------- 多选模式（长按进入，像苹果相册） ----------
+function selectedFiles() { return FILES.filter(function (f) { return selected[f.id]; }); }
+function enterSelect(id) {
+  selectMode = true;
+  selected = {};
+  if (id) selected[id] = true;
+  document.body.classList.add('selecting');
+  syncSelectDom();
+  updateBatchBar();
+  if (navigator.vibrate) navigator.vibrate(15);
+}
+function exitSelect() {
+  selectMode = false;
+  selected = {};
+  document.body.classList.remove('selecting');
+  syncSelectDom();
+  updateBatchBar();
+}
+function syncSelectDom() {
+  document.querySelectorAll('[data-file]').forEach(function (el) {
+    el.classList.toggle('selected', !!selected[el.dataset.file]);
+  });
+}
+function toggleSelect(id) {
+  if (selected[id]) delete selected[id]; else selected[id] = true;
+  syncSelectDom();
+  updateBatchBar();
+}
+function updateBatchBar() {
+  var bar = document.getElementById('batch-bar');
+  var list = selectedFiles();
+  bar.classList.toggle('open', selectMode);
+  document.getElementById('batch-count').textContent = '已选 ' + list.length + ' 个';
+  var inTrash = list.length && list.every(function (f) { return f.deleted; });
+  var ops = inTrash
+    ? [['restore', '恢复'], ['download', '下载'], ['purge', '彻底删除', 1]]
+    : [['download', '下载'], ['move', '移动'], ['fav', '收藏'], ['delete', '删除', 1]];
+  document.getElementById('batch-ops').innerHTML = ops.map(function (o) {
+    return '<button type="button" class="' + (o[2] ? 'danger' : '') + '" data-batch="' + o[0] + '">' + o[1] + '</button>';
+  }).join('');
+}
+document.getElementById('batch-cancel').addEventListener('click', exitSelect);
+document.getElementById('batch-all').addEventListener('click', function () {
+  // 全选当前页面可见的卡片
+  var view = document.querySelector('.view.on') || document;
+  view.querySelectorAll('[data-file]').forEach(function (el) { selected[el.dataset.file] = true; });
+  syncSelectDom();
+  updateBatchBar();
+});
+document.getElementById('batch-ops').addEventListener('click', async function (e) {
+  var btn = e.target.closest('[data-batch]');
+  if (!btn) return;
+  var list = selectedFiles();
+  if (!list.length) { toast('先选几个文件'); return; }
+  var act = btn.dataset.batch;
+  if (act === 'download') {
+    toast('开始下载 ' + list.length + ' 个文件');
+    list.forEach(function (f, i) {
+      setTimeout(function () {
+        var a = document.createElement('a');
+        a.href = '/download/' + f.id; a.download = f.name;
+        document.body.appendChild(a); a.click(); a.remove();
+      }, i * 450);
+    });
+    exitSelect();
+  } else if (act === 'move') {
+    openPosSheet('move', null, null, list);
+  } else if (act === 'fav') {
+    var todo = list.filter(function (f) { return !f.fav; });
+    for (var i = 0; i < todo.length; i++) {
+      try {
+        var r = await fetch('/fav/' + todo[i].id, { method: 'POST' });
+        if (r.ok) { var j = await r.json(); todo[i].fav = !!j.fav; }
+      } catch (err) {}
+    }
+    toast('已收藏 ' + todo.length + ' 个');
+    exitSelect();
+    renderAll();
+  } else if (act === 'delete') {
+    if (!confirm('把选中的 ' + list.length + ' 个文件移到回收站？之后还能恢复。')) return;
+    var ok = 0;
+    for (var i2 = 0; i2 < list.length; i2++) {
+      try {
+        var r2 = await fetch('/delete/' + list[i2].id, { method: 'POST' });
+        if (r2.ok) { list[i2].deleted = Date.now(); ok++; }
+      } catch (err) {}
+    }
+    toast('已移到回收站 ' + ok + ' 个');
+    exitSelect();
+    renderAll();
+  } else if (act === 'restore') {
+    var ok2 = 0;
+    for (var i3 = 0; i3 < list.length; i3++) {
+      try {
+        var r3 = await fetch('/restore/' + list[i3].id, { method: 'POST' });
+        if (r3.ok) { list[i3].deleted = 0; ok2++; }
+      } catch (err) {}
+    }
+    toast('已恢复 ' + ok2 + ' 个');
+    exitSelect();
+    renderAll();
+  } else if (act === 'purge') {
+    if (!confirm('彻底删除选中的 ' + list.length + ' 个文件？这回真找不回来了。')) return;
+    var ids = {};
+    for (var i4 = 0; i4 < list.length; i4++) {
+      try {
+        var r4 = await fetch('/purge/' + list[i4].id, { method: 'POST' });
+        if (r4.ok) ids[list[i4].id] = true;
+      } catch (err) {}
+    }
+    FILES = FILES.filter(function (f) { return !ids[f.id]; });
+    toast('已彻底删除 ' + Object.keys(ids).length + ' 个');
+    exitSelect();
+    renderAll();
+  }
+});
+// 长按检测 + 多选时点卡片=勾选（捕获阶段拦在打开查看器之前）
+var pressTimer = null, pressId = null, pressX = 0, pressY = 0, suppressClick = false;
+document.addEventListener('pointerdown', function (e) {
+  var card = e.target.closest('[data-file]');
+  if (!card || e.target.closest('[data-menu]') || e.target.closest('[data-fav]')) return;
+  pressId = card.dataset.file; pressX = e.clientX; pressY = e.clientY;
+  clearTimeout(pressTimer);
+  pressTimer = setTimeout(function () {
+    if (!pressId) return;
+    suppressClick = true;
+    if (selectMode) toggleSelect(pressId); else enterSelect(pressId);
+    pressId = null;
+  }, 500);
+}, true);
+document.addEventListener('pointermove', function (e) {
+  if (pressId && (Math.abs(e.clientX - pressX) > 12 || Math.abs(e.clientY - pressY) > 12)) {
+    clearTimeout(pressTimer); pressId = null;
+  }
+}, true);
+['pointerup', 'pointercancel'].forEach(function (ev) {
+  document.addEventListener(ev, function () { clearTimeout(pressTimer); pressId = null; }, true);
+});
+document.addEventListener('contextmenu', function (e) {
+  if (e.target.closest('[data-file]')) e.preventDefault();
+}, true);
+document.addEventListener('click', function (e) {
+  if (suppressClick) { suppressClick = false; e.preventDefault(); e.stopPropagation(); return; }
+  var menu = e.target.closest('[data-menu]');
+  if (menu) {
+    e.preventDefault(); e.stopPropagation();
+    if (selectMode) { toggleSelect(menu.dataset.menu); return; }
+    var f = fileById(menu.dataset.menu);
+    if (f) openActionSheet(f);
+    return;
+  }
+  if (selectMode) {
+    var card = e.target.closest('[data-file]');
+    if (card) {
+      e.preventDefault(); e.stopPropagation();
+      toggleSelect(card.dataset.file);
+    }
+  }
+}, true);
 
 // ---------- 删除（二次确认） ----------
 async function deleteFile(f, inViewer) {
@@ -1910,6 +2221,7 @@ document.addEventListener('click', function (e) {
 var posMode = ''; // 'upload' | 'move'
 var posFiles = [];
 var posMoveFile = null;
+var posMoveFiles = null;
 var posSel = ''; // ''=根目录
 function renderPosList() {
   var items = [{ id: '', name: '根目录（全部）', sub: '不放进任何文件夹', ico: '☁️' }]
@@ -1927,14 +2239,15 @@ function renderPosList() {
       '<span class="pos-check">✓</span></button>';
   }).join('');
 }
-function openPosSheet(mode, files, moveFile) {
+function openPosSheet(mode, files, moveFile, moveFiles) {
   posMode = mode;
   posFiles = files || [];
   posMoveFile = moveFile || null;
-  posSel = mode === 'move' ? (moveFile.folder || '') : (currentFolder || '');
+  posMoveFiles = moveFiles || null;
+  posSel = mode === 'move' ? ((moveFile && moveFile.folder) || '') : (currentFolder || '');
   document.getElementById('pos-title').textContent = mode === 'move' ? '移动到…' : '选择存储位置';
   document.getElementById('pos-sub').textContent = mode === 'move'
-    ? '把「' + moveFile.name + '」移到选中的位置'
+    ? (posMoveFiles ? '把选中的 ' + posMoveFiles.length + ' 个文件移到选中的位置' : '把「' + moveFile.name + '」移到选中的位置')
     : '已选择 ' + posFiles.length + ' 个文件，选好位置点「上传」开始传';
   document.getElementById('pos-ok').textContent = mode === 'move' ? '移动到这里' : '上传';
   renderPosList();
@@ -1944,7 +2257,7 @@ function openPosSheet(mode, files, moveFile) {
 function closePosSheet() {
   document.getElementById('pos-mask').classList.remove('open');
   document.getElementById('pos-sheet').classList.remove('open');
-  posMode = ''; posFiles = []; posMoveFile = null;
+  posMode = ''; posFiles = []; posMoveFile = null; posMoveFiles = null;
 }
 document.getElementById('pos-cancel').addEventListener('click', function () {
   if (posMode === 'upload') toast('已取消上传');
@@ -1976,16 +2289,19 @@ document.getElementById('pos-ok').addEventListener('click', async function () {
     var files = posFiles, target = posSel;
     closePosSheet();
     startUpload(files, target);
-  } else if (posMode === 'move' && posMoveFile) {
-    var f = posMoveFile, dest = posSel;
-    try {
-      await folderApi('/move', { fileId: f.id, folder: dest });
-      f.folder = dest;
-      closePosSheet();
-      renderAll();
-      var fo = dest && folderById(dest);
-      toast(fo ? '已移到「' + fo.name + '」' : '已移到根目录');
-    } catch (e) { toast(e.message); }
+  } else if (posMode === 'move' && (posMoveFile || posMoveFiles)) {
+    var list = posMoveFiles || [posMoveFile], dest = posSel, moved = 0;
+    for (var i = 0; i < list.length; i++) {
+      try {
+        await folderApi('/move', { fileId: list[i].id, folder: dest });
+        list[i].folder = dest; moved++;
+      } catch (e) { toast(e.message); break; }
+    }
+    closePosSheet();
+    if (selectMode) exitSelect();
+    renderAll();
+    var fo = dest && folderById(dest);
+    toast('已移动 ' + moved + ' 个文件' + (fo ? '到「' + fo.name + '」' : '到根目录'));
   }
 });
 document.addEventListener('click', function (e) {
@@ -2176,14 +2492,16 @@ function uploadViaServer(file, row, folder) {
 function miniTile(f) {
   var k = kind(f);
   var thumb;
-  if (k === 'image') thumb = '<img loading="lazy" src="/view/' + f.id + '" alt="" onerror="this.outerHTML=\\'<div class=noimg>🖼️</div>\\'">';
+  if (k === 'image') thumb = '<img loading="lazy" draggable="false" src="/view/' + f.id + '" alt="" onerror="this.outerHTML=\\'<div class=noimg>🖼️</div>\\'">';
   else if (k === 'video') thumb = '<video preload="metadata" muted playsinline src="/view/' + f.id + '#t=0.1"></video><div class="play">▶</div>';
   else thumb = '<div class="noimg">' + icon(f) + '</div>';
   var open = (k !== 'file') ? ' data-open="' + f.id + '"' : '';
-  return '<div class="tile"><div class="thumb"' + open + '>' + thumb +
-    '<button type="button" class="star' + (f.fav ? ' on' : '') + '" data-fav="' + f.id + '">' + (f.fav ? '★' : '☆') + '</button></div>' +
-    '<div class="tile-meta"><div class="tile-name" title="' + esc(f.name) + '">' + esc(f.name) + '</div>' +
-    '<div class="tile-sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.created) + '</div></div></div>';
+  return '<div class="tile' + selCls(f) + '" data-file="' + f.id + '"><div class="thumb"' + open + '>' + thumb +
+    '<span class="sel-check">✓</span>' +
+    '<button type="button" class="star' + (f.fav ? ' on' : '') + '" data-fav="' + f.id + '" title="收藏">' + (f.fav ? '★' : '☆') + '</button></div>' +
+    '<div class="tile-meta"><div class="tm"><div class="tile-name" title="' + esc(f.name) + '">' + esc(f.name) + '</div>' +
+    '<div class="tile-sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.created) + '</div></div>' +
+    '<button type="button" class="dots" data-menu="' + f.id + '" title="操作">···</button></div></div>';
 }
 function renderHome() {
   var act = publicFiles();
@@ -2225,12 +2543,11 @@ function renderTrash() {
   box.innerHTML = '<div class="rows">' + trash.map(function (f) {
     var k = kind(f);
     var openable = (k !== 'file');
-    return '<div class="row"><div class="ico">' + (k === 'image' ? '🖼️' : k === 'video' ? '🎬' : icon(f)) + '</div>' +
-      '<div class="meta"><div class="name" title="' + esc(f.name) + '">' + esc(f.name) + '</div>' +
+    return '<div class="row' + selCls(f) + '" data-file="' + f.id + '"><span class="sel-check">✓</span>' +
+      '<div class="ico"' + (openable ? ' data-open="' + f.id + '" style="cursor:pointer"' : '') + '>' + (k === 'image' ? '🖼️' : k === 'video' ? '🎬' : icon(f)) + '</div>' +
+      '<div class="meta"' + (openable ? ' data-open="' + f.id + '" style="cursor:pointer"' : '') + '><div class="name" title="' + esc(f.name) + '">' + esc(f.name) + '</div>' +
       '<div class="sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.deleted) + ' 删除</div></div>' +
-      (openable ? '<button class="mini" data-open="' + f.id + '">查看</button>' : '') +
-      '<button class="mini" data-restore="' + f.id + '">恢复</button>' +
-      '<button class="mini del" data-purge="' + f.id + '">彻底删除</button></div>';
+      '<button type="button" class="dots" data-menu="' + f.id + '" title="操作">···</button></div>';
   }).join('') + '</div>';
 }
 function renderAll() {
@@ -3019,6 +3336,18 @@ async function handleFolderUnlock(req: Request): Promise<Response> {
   }));
   return Response.json({ ok: true, files }, { headers: { "set-cookie": unlockCookie(req, entries) } });
 }
+async function handleRename(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { fileId?: string; name?: string };
+  const fileId = (body.fileId ?? "").trim();
+  const name = (body.name ?? "").trim().slice(0, 200);
+  if (!ID_RE.test(fileId)) return Response.json({ error: "文件不存在" }, { status: 404 });
+  if (!name) return Response.json({ error: "文件名不能为空" }, { status: 400 });
+  if (await fileLockedFor(req, fileId))
+    return Response.json({ error: "这个文件在上锁文件夹里，先解锁再操作" }, { status: 403 });
+  const rows = (await sql`UPDATE file_meta SET name = ${name} WHERE id = ${fileId} RETURNING id`) as { id: string }[];
+  if (!rows.length) return Response.json({ error: "文件不存在" }, { status: 404 });
+  return Response.json({ ok: true, name });
+}
 async function handleMove(req: Request): Promise<Response> {
   const body = (await req.json().catch(() => ({}))) as { fileId?: string; folder?: string };
   const fileId = (body.fileId ?? "").trim();
@@ -3317,6 +3646,7 @@ Bun.serve({
       if (req.method === "POST" && path === "/folder/password") return await handleFolderPassword(req);
       if (req.method === "POST" && path === "/folder/unlock") return await handleFolderUnlock(req);
       if (req.method === "POST" && path === "/move") return await handleMove(req);
+      if (req.method === "POST" && path === "/rename") return await handleRename(req);
       if (req.method === "GET" && path === "/contacts/list") return await handleContactsList();
       if (req.method === "POST" && path === "/contacts/save") return await handleContactSave(req);
       if (req.method === "POST" && path === "/contacts/delete") return await handleContactDelete(req);
