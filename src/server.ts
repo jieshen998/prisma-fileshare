@@ -31,6 +31,17 @@ await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS password TEXT`;
 // 收藏 / 回收站：兼容加列，旧文件默认未收藏、不在回收站，数据零迁移。
 await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS fav BOOLEAN NOT NULL DEFAULT false`;
 await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ`;
+// 文件夹：file_meta.folder 存文件夹 id（NULL=根目录，旧文件默认根目录）；
+// 文件夹元数据单独一张表，pw_hash 非空即上锁（加密空间），只存哈希不存明文。
+await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS folder TEXT`;
+await sql`
+  CREATE TABLE IF NOT EXISTS folders (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    pw_hash TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )
+`;
 await sql`CREATE TABLE IF NOT EXISTS site_config (key TEXT PRIMARY KEY, value TEXT)`;
 
 function hashPassword(pw: string): string {
@@ -99,13 +110,94 @@ const ID_RE = /^[a-z0-9]{1,64}$/;
 
 type FileRow = {
   id: string; name: string; mime: string; size: number; created_at: string;
-  fav: boolean; deleted_at: string | null;
+  fav: boolean; deleted_at: string | null; folder: string | null;
 };
 
 async function listFiles(): Promise<FileRow[]> {
   return (await sql`
-    SELECT id, name, mime, size, created_at, fav, deleted_at FROM file_meta ORDER BY created_at DESC
+    SELECT id, name, mime, size, created_at, fav, deleted_at, folder FROM file_meta ORDER BY created_at DESC
   `) as FileRow[];
+}
+
+type FolderRow = { id: string; name: string; pw_hash: string | null; created_at: string };
+
+async function listFolders(): Promise<FolderRow[]> {
+  return (await sql`SELECT id, name, pw_hash, created_at FROM folders ORDER BY created_at ASC`) as FolderRow[];
+}
+async function getFolder(id: string): Promise<FolderRow | null> {
+  if (!ID_RE.test(id)) return null;
+  const rows = (await sql`SELECT id, name, pw_hash, created_at FROM folders WHERE id = ${id}`) as FolderRow[];
+  return rows[0] ?? null;
+}
+function folderPwHash(id: string, pw: string): string {
+  return new Bun.CryptoHasher("sha256").update(`folder:${id}:${pw}`).digest("hex");
+}
+
+// 文件夹解锁标记：cookie 里记「文件夹id.过期时间.签名」，签名绑定该文件夹当前密码哈希，
+// 改/取消密码后旧标记自动失效；退出登录时整条 cookie 清掉，重新上锁。
+const UNLOCK_TTL = 12 * 3600; // 解锁有效 12 小时
+function unlockSig(id: string, exp: number, pwHash: string): string {
+  return new Bun.CryptoHasher("sha256").update(`unlock:${id}:${exp}:${pwHash}`).digest("hex");
+}
+function unlockedIds(req: Request, folders: FolderRow[]): Set<string> {
+  const out = new Set<string>();
+  const cookie = req.headers.get("cookie") ?? "";
+  const raw = cookie.match(/fs_unlock=([^;]+)/)?.[1];
+  if (!raw) return out;
+  const now = Math.floor(Date.now() / 1000);
+  for (const part of decodeURIComponent(raw).split(",")) {
+    const [id, expStr, sig] = part.split(".");
+    if (!id || !expStr || !sig) continue;
+    const exp = Number(expStr);
+    if (!(exp > now)) continue;
+    const f = folders.find((x) => x.id === id);
+    if (f?.pw_hash && sig === unlockSig(id, exp, f.pw_hash)) out.add(id);
+  }
+  return out;
+}
+function unlockCookie(req: Request, entries: string[]): string {
+  const https = new URL(req.url).protocol === "https:" || req.headers.get("x-forwarded-proto") === "https";
+  return `fs_unlock=${encodeURIComponent(entries.join(","))}; HttpOnly; Path=/; Max-Age=${UNLOCK_TTL}; SameSite=Lax${https ? "; Secure" : ""}`;
+}
+// 保留现有未过期标记，增删某一个文件夹的解锁状态，生成新 cookie 值
+function nextUnlockEntries(req: Request, folders: FolderRow[], changeId: string, grant: FolderRow | null): string[] {
+  const cookie = req.headers.get("cookie") ?? "";
+  const raw = cookie.match(/fs_unlock=([^;]+)/)?.[1];
+  const now = Math.floor(Date.now() / 1000);
+  const kept: string[] = [];
+  if (raw) {
+    for (const part of decodeURIComponent(raw).split(",")) {
+      const [id, expStr, sig] = part.split(".");
+      if (!id || id === changeId || !expStr || !sig) continue;
+      const exp = Number(expStr);
+      const f = folders.find((x) => x.id === id);
+      if (exp > now && f?.pw_hash && sig === unlockSig(id, exp, f.pw_hash)) kept.push(part);
+    }
+  }
+  if (grant?.pw_hash) {
+    const exp = now + UNLOCK_TTL;
+    kept.push(`${grant.id}.${exp}.${unlockSig(grant.id, exp, grant.pw_hash)}`);
+  }
+  return kept;
+}
+// 某个文件当前是否被上锁文件夹挡住（服务端校验，未解锁一律拒绝查看/下载/操作）
+async function fileLockedFor(req: Request, fileId: string): Promise<boolean> {
+  const rows = (await sql`SELECT folder FROM file_meta WHERE id = ${fileId}`) as { folder: string | null }[];
+  const folderId = rows[0]?.folder;
+  if (!folderId) return false;
+  const folder = await getFolder(folderId);
+  if (!folder?.pw_hash) return false;
+  return !unlockedIds(req, [folder]).has(folderId);
+}
+// 上传/移动目标文件夹校验：不存在或上锁未解锁都拒绝；返回文件夹 id 或 null（根目录）
+async function resolveTargetFolder(req: Request, raw: unknown): Promise<{ folder: string | null } | { error: string; status: number }> {
+  const id = typeof raw === "string" ? raw.trim() : "";
+  if (!id) return { folder: null };
+  const folder = await getFolder(id);
+  if (!folder) return { error: "文件夹不存在", status: 400 };
+  if (folder.pw_hash && !unlockedIds(req, [folder]).has(id))
+    return { error: "这个文件夹已上锁，先解锁再操作", status: 403 };
+  return { folder: id };
 }
 
 
@@ -555,10 +647,11 @@ async function handleLogin(req: Request): Promise<Response> {
 }
 
 function handleLogout(): Response {
-  return new Response(null, {
-    status: 303,
-    headers: { location: "/", "set-cookie": "fs_admin=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax" },
-  });
+  // 退出登录同时清掉文件夹解锁标记，所有上锁文件夹重新上锁
+  const headers = new Headers({ location: "/" });
+  headers.append("set-cookie", "fs_admin=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax");
+  headers.append("set-cookie", "fs_unlock=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax");
+  return new Response(null, { status: 303, headers });
 }
 
 // 修改登录密码（必须已登录 + 输对旧密码；私人云盘不允许取消密码）
@@ -574,9 +667,13 @@ async function handleChangePassword(req: Request): Promise<Response> {
 }
 
 // ---------- 云盘主页 ----------
-async function renderHome(url: URL): Promise<Response> {
-  const files = await listFiles();
-  const data = files.map((f) => ({
+async function renderHome(req: Request, url: URL): Promise<Response> {
+  const [files, folders] = await Promise.all([listFiles(), listFolders()]);
+  const unlocked = unlockedIds(req, folders);
+  const lockedIds = new Set(folders.filter((f) => f.pw_hash && !unlocked.has(f.id)).map((f) => f.id));
+  // 上锁且未解锁文件夹里的文件，服务端根本不下发到页面（主页/媒体/搜索自然看不到）
+  const visible = files.filter((f) => !f.folder || !lockedIds.has(f.folder));
+  const data = visible.map((f) => ({
     id: f.id,
     name: f.name,
     mime: f.mime,
@@ -584,9 +681,23 @@ async function renderHome(url: URL): Promise<Response> {
     created: new Date(f.created_at).getTime(),
     fav: !!f.fav,
     deleted: f.deleted_at ? new Date(f.deleted_at).getTime() : 0,
+    folder: f.folder || "",
   }));
+  // 文件夹卡片要显示文件数/大小（含上锁文件夹，只给汇总不给文件明细；回收站不计入）
+  const folderData = folders.map((fo) => {
+    const inside = files.filter((f) => f.folder === fo.id && !f.deleted_at);
+    return {
+      id: fo.id,
+      name: fo.name,
+      locked: !!fo.pw_hash,
+      unlocked: unlocked.has(fo.id),
+      count: inside.length,
+      size: inside.reduce((s, f) => s + Number(f.size), 0),
+    };
+  });
   // 嵌入 JSON 时转义 </script> 等危险序列，文件名再怪也冲不破页面
   const dataJson = JSON.stringify(data).replace(/</g, "\\u003c");
+  const foldersJson = JSON.stringify(folderData).replace(/</g, "\\u003c");
   const banner = url.searchParams.has("pwok")
     ? "登录密码已修改"
     : url.searchParams.has("pwerr")
@@ -926,6 +1037,61 @@ ${THEME_HEAD}
     border: 1px solid var(--border); background: var(--card-soft); color: var(--text-soft);
     width: 36px; height: 36px; border-radius: 50%; cursor: pointer; font-size: 17px; flex-shrink: 0;
   }
+  /* 文件夹卡片 / 文件夹内标题栏 / 选择存储位置面板 */
+  .folder-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 13px; margin-bottom: 16px; }
+  @media (max-width: 560px) { .folder-grid { grid-template-columns: repeat(2, 1fr); gap: 9px; } }
+  .folder-card {
+    position: relative; background: var(--card); border-radius: 16px; padding: 16px 14px 13px;
+    box-shadow: 0 3px 14px var(--shadow-card); cursor: pointer; transition: transform .16s, box-shadow .16s;
+  }
+  .folder-card:hover { transform: translateY(-2px); box-shadow: 0 10px 26px var(--shadow-card-hover); }
+  .folder-card .fico { font-size: 34px; line-height: 1.1; }
+  .folder-card .fname { font-size: 14.5px; font-weight: 600; color: var(--text-strong); margin-top: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .folder-card .fsub { font-size: 12px; color: var(--faint2); margin-top: 3px; }
+  .folder-card .fmore {
+    position: absolute; top: 8px; right: 8px; width: 32px; height: 32px; border: 0; border-radius: 50%;
+    background: transparent; color: var(--muted); font-size: 18px; cursor: pointer;
+  }
+  .folder-card .fmore:hover { background: var(--mini-hover-bg); }
+  .folder-empty { color: var(--faint2); font-size: 13.5px; padding: 4px 2px 16px; }
+  #folder-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
+  .folder-bar-name { font-size: 19px; font-weight: 700; color: var(--text-strong); margin-right: auto; }
+  #folder-bar .mini { flex: none; padding: 7px 14px; border-radius: 999px; }
+  #pos-mask {
+    position: fixed; inset: 0; background: rgba(8,14,26,.5); z-index: 64;
+    opacity: 0; pointer-events: none; transition: opacity .22s;
+  }
+  #pos-mask.open { opacity: 1; pointer-events: auto; }
+  #pos-sheet {
+    position: fixed; left: 50%; transform: translate(-50%, 24px); z-index: 65;
+    bottom: calc(16px + env(safe-area-inset-bottom));
+    width: min(460px, calc(100vw - 28px)); max-height: 76vh; display: flex; flex-direction: column;
+    background: var(--card); border-radius: 24px; padding: 18px 14px 14px;
+    box-shadow: 0 24px 60px rgba(8,14,26,.4);
+    opacity: 0; pointer-events: none; transition: all .24s cubic-bezier(.2,.9,.3,1.05);
+  }
+  #pos-sheet.open { opacity: 1; pointer-events: auto; transform: translate(-50%, 0); }
+  .pos-head { display: flex; align-items: center; justify-content: space-between; padding: 0 6px; }
+  .pos-head span { font-size: 17px; font-weight: 700; color: var(--text-strong); }
+  #pos-cancel { border: 0; background: var(--mini-bg); color: var(--text-soft); border-radius: 999px; padding: 7px 16px; font-size: 13.5px; cursor: pointer; }
+  .pos-sub { color: var(--faint); font-size: 12.5px; padding: 6px 6px 10px; }
+  #pos-list { overflow-y: auto; }
+  .pos-item {
+    display: flex; align-items: center; gap: 13px; width: 100%; border: 0; background: transparent;
+    cursor: pointer; text-align: left; padding: 13px 10px; border-radius: 16px; font-size: 15px; color: var(--text);
+  }
+  .pos-item:hover { background: var(--mini-hover-bg); }
+  .pos-item .si { width: 44px; height: 44px; border-radius: 50%; flex-shrink: 0; background: var(--noimg-bg); display: flex; align-items: center; justify-content: center; font-size: 20px; }
+  .pos-item small { display: block; color: var(--faint); font-size: 12px; margin-top: 2px; }
+  .pos-item .pos-check { margin-left: auto; color: var(--accent-text); font-weight: 700; font-size: 18px; opacity: 0; }
+  .pos-item.sel { background: var(--mini-hover-bg); }
+  .pos-item.sel .pos-check { opacity: 1; }
+  .pos-foot { display: flex; gap: 10px; padding-top: 12px; }
+  .pos-foot .ghost { flex: none; }
+  #pos-ok {
+    flex: 1; border: 0; border-radius: 999px; padding: 12px; font-size: 15px; font-weight: 600;
+    color: #fff; background: var(--grad-btn); cursor: pointer; box-shadow: 0 8px 20px var(--shadow-accent);
+  }
 </style>
 </head>
 <body>
@@ -966,6 +1132,17 @@ ${THEME_HEAD}
       <div><div class="num" id="st-size">-</div><div class="lab">已用空间</div></div>
       <div><div class="num" id="st-count">-</div><div class="lab">文件总数</div></div>
       <div><div class="num" id="st-media">-</div><div class="lab">图片 / 视频</div></div>
+    </div>
+    <div id="folder-bar" style="display:none">
+      <button type="button" class="back-btn" id="folder-back">‹</button>
+      <span class="folder-bar-name" id="folder-bar-name"></span>
+      <button type="button" class="mini" id="folder-rename">重命名</button>
+      <button type="button" class="mini" id="folder-lock">🔒 密码</button>
+      <button type="button" class="mini del" id="folder-delete">删除文件夹</button>
+    </div>
+    <div id="folders-sec">
+      <div class="sec-title" style="margin-top:4px">📁 文件夹<span class="more" id="folder-new">＋ 新建文件夹</span></div>
+      <div id="folders"></div>
     </div>
     <div id="drop">
       <div class="big">⬆️ 点击选择，或把文件拖到这里</div>
@@ -1050,6 +1227,16 @@ ${THEME_HEAD}
 <input id="in-photo" class="hidden-file" type="file" accept="image/*,video/*" multiple>
 <input id="in-camera" class="hidden-file" type="file" accept="image/*" capture="environment">
 <input id="in-file" class="hidden-file" type="file" multiple>
+<div id="pos-mask"></div>
+<div id="pos-sheet">
+  <div class="pos-head"><span id="pos-title">选择存储位置</span><button type="button" id="pos-cancel">取消</button></div>
+  <div class="pos-sub" id="pos-sub"></div>
+  <div id="pos-list"></div>
+  <div class="pos-foot">
+    <button type="button" class="ghost" id="pos-new">＋ 新建文件夹</button>
+    <button type="button" id="pos-ok">上传</button>
+  </div>
+</div>
 <div id="toast"></div>
 <div id="viewer">
   <div class="v-bar">
@@ -1069,6 +1256,8 @@ ${THEME_HEAD}
 </div>
 <script>
 var FILES = ${dataJson};
+var FOLDERS = ${foldersJson};
+var currentFolder = ''; // ''=全部（根目录+未上锁文件夹），否则为文件夹 id
 var filter = 'all';
 var keyword = '';
 var viewList = [];
@@ -1118,6 +1307,14 @@ function toast(text) {
 
 function activeFiles() { return FILES.filter(function (f) { return !f.deleted; }); }
 function trashFiles() { return FILES.filter(function (f) { return f.deleted; }); }
+function folderById(id) { return FOLDERS.find(function (x) { return x.id === id; }); }
+// 上锁文件夹里的文件只在文件夹内可见：主页近期/收藏、媒体页、全部列表与搜索都不出现
+function inLockedFolder(f) {
+  if (!f.folder) return false;
+  var fo = folderById(f.folder);
+  return !!(fo && fo.locked);
+}
+function publicFiles() { return activeFiles().filter(function (f) { return !inLockedFolder(f); }); }
 function renderStats() {
   var total = 0, imgs = 0, vids = 0, trashSize = 0;
   var act = activeFiles();
@@ -1128,16 +1325,22 @@ function renderStats() {
     if (k === 'video') vids++;
   });
   trashFiles().forEach(function (f) { trashSize += f.size; });
+  // 上锁未解锁文件夹的文件不在 FILES 里，用服务端汇总补进总空间/总数
+  var hiddenCount = 0;
+  FOLDERS.forEach(function (fo) {
+    if (fo.locked && !fo.unlocked) { total += fo.size; hiddenCount += fo.count; }
+  });
+  var totalCount = act.length + hiddenCount;
   document.getElementById('st-size').textContent = fmtSize(total);
-  document.getElementById('st-count').textContent = act.length;
+  document.getElementById('st-count').textContent = totalCount;
   document.getElementById('st-media').textContent = imgs + ' / ' + vids;
   document.getElementById('greet-usage').textContent =
-    '已使用 ' + fmtSize(total) + ' · 共 ' + act.length + ' 个文件（图片 ' + imgs + ' · 视频 ' + vids + '）· 存储上限官方未公布，进度条按每月 10GB 下载流量参照';
+    '已使用 ' + fmtSize(total) + ' · 共 ' + totalCount + ' 个文件（图片 ' + imgs + ' · 视频 ' + vids + '）· 存储上限官方未公布，进度条按每月 10GB 下载流量参照';
   // 进度条以每月约 10GB 下载流量为参照刻度（不是存储总容量）
   document.getElementById('greet-bar').style.width =
     Math.min(100, Math.max(3, total / 10737418240 * 100)) + '%';
   document.getElementById('menu-storage').textContent =
-    '已用 ' + fmtSize(total) + ' · ' + act.length + ' 个文件';
+    '已用 ' + fmtSize(total) + ' · ' + totalCount + ' 个文件';
   var tc = trashFiles().length;
   document.getElementById('menu-trash').textContent =
     tc ? tc + ' 个文件 · ' + fmtSize(trashSize) : '空';
@@ -1157,6 +1360,7 @@ function tileHtml(f) {
     '<div class="tile-sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.created) + '</div>' +
     '<div class="tile-btns"><button type="button" class="mini" data-save="' + f.id + '">保存到相册</button>' +
     '<a class="mini" href="/download/' + f.id + '">下载</a>' +
+    '<button type="button" class="mini" data-move="' + f.id + '">移动</button>' +
     '<button class="mini del" data-del="' + f.id + '">删除</button></div></div></div>';
 }
 function rowHtml(f) {
@@ -1168,12 +1372,17 @@ function rowHtml(f) {
     '<button class="mini starbtn' + (f.fav ? ' on' : '') + '" data-fav="' + f.id + '">' + (f.fav ? '★' : '☆') + '</button>' +
     (openable ? '<button class="mini" data-open="' + f.id + '">打开</button>' : '') +
     '<a class="mini" href="/download/' + f.id + '">下载</a>' +
+    '<button class="mini" data-move="' + f.id + '">移动</button>' +
     '<button class="mini del" data-del="' + f.id + '">删除</button></div>';
 }
 
 function render() {
   renderStats();
+  renderFolders();
   var list = activeFiles().filter(function (f) {
+    // 文件夹内只看该文件夹；全部视图不显示上锁文件夹文件（搜索也搜不到）
+    if (currentFolder) { if (f.folder !== currentFolder) return false; }
+    else if (inLockedFolder(f)) return false;
     var k = kind(f);
     if (filter === 'fav' && !f.fav) return false;
     if (filter === 'image' && k !== 'image') return false;
@@ -1230,8 +1439,11 @@ function openViewer(id) {
     if (k === 'file') return false;
     if (currentView === 'trash') return !!f.deleted;
     if (f.deleted) return false;
-    if (currentView === 'media') return k === 'image' || k === 'video';
+    if (currentView === 'media') return (k === 'image' || k === 'video') && !inLockedFolder(f);
+    if (currentView === 'home' && inLockedFolder(f)) return false;
     if (currentView === 'drive') {
+      if (currentFolder) { if (f.folder !== currentFolder) return false; }
+      else if (inLockedFolder(f)) return false;
       if (filter === 'fav' && !f.fav) return false;
       if (filter === 'image' && k !== 'image') return false;
       if (filter === 'video' && k !== 'video') return false;
@@ -1435,6 +1647,260 @@ document.getElementById('v-star').addEventListener('click', function () {
   if (f) toggleFav(f);
 });
 
+// ---------- 文件夹（新建/重命名/删除/密码锁/移动） ----------
+function folderStats(fo) {
+  // 已解锁/未上锁时文件都在 FILES 里现算；上锁未解锁用服务端汇总
+  if (fo.locked && !fo.unlocked) return { count: fo.count, size: fo.size };
+  var inside = activeFiles().filter(function (f) { return f.folder === fo.id; });
+  return { count: inside.length, size: inside.reduce(function (s, f) { return s + f.size; }, 0) };
+}
+function renderFolders() {
+  var bar = document.getElementById('folder-bar');
+  var sec = document.getElementById('folders-sec');
+  if (currentFolder) {
+    var cur = folderById(currentFolder);
+    bar.style.display = 'flex';
+    sec.style.display = 'none';
+    document.getElementById('folder-bar-name').textContent =
+      (cur && cur.locked ? '🔒 ' : '📁 ') + (cur ? cur.name : '文件夹');
+    document.getElementById('folder-lock').textContent = cur && cur.locked ? '🔒 改/取消密码' : '🔒 设置密码';
+  } else {
+    bar.style.display = 'none';
+    sec.style.display = '';
+  }
+  var box = document.getElementById('folders');
+  if (!FOLDERS.length) {
+    box.innerHTML = '<div class="folder-empty">还没有文件夹，点右上「新建文件夹」把照片视频分门别类放；文件夹还能设置密码锁住。</div>';
+    return;
+  }
+  box.innerHTML = '<div class="folder-grid">' + FOLDERS.map(function (fo) {
+    var st = folderStats(fo);
+    return '<div class="folder-card" data-folder-open="' + fo.id + '">' +
+      '<button type="button" class="fmore" data-folder-menu="' + fo.id + '" title="文件夹操作">⋯</button>' +
+      '<div class="fico">' + (fo.locked ? '🔐' : '📁') + '</div>' +
+      '<div class="fname" title="' + esc(fo.name) + '">' + (fo.locked ? '🔒 ' : '') + esc(fo.name) + '</div>' +
+      '<div class="fsub">' + st.count + ' 个文件 · ' + fmtSize(st.size) +
+      (fo.locked ? (fo.unlocked ? ' · 已解锁' : ' · 已上锁') : '') + '</div></div>';
+  }).join('') + '</div>';
+}
+async function folderApi(path, body) {
+  var r = await fetch(path, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  });
+  var j = await r.json().catch(function () { return {}; });
+  if (!r.ok) throw new Error(j.error || '操作失败，稍后再试');
+  return j;
+}
+async function createFolderFlow() {
+  var name = prompt('新建文件夹名称', '');
+  if (name === null) return null;
+  name = name.trim();
+  if (!name) { toast('文件夹名称不能为空'); return null; }
+  try {
+    var j = await folderApi('/folder/create', { name: name });
+    var fo = { id: j.id, name: j.name, locked: false, unlocked: false, count: 0, size: 0 };
+    FOLDERS.push(fo);
+    renderAll();
+    toast('已创建文件夹「' + fo.name + '」');
+    return fo;
+  } catch (e) { toast(e.message); return null; }
+}
+async function renameFolderFlow(fo) {
+  var name = prompt('重命名文件夹', fo.name);
+  if (name === null) return;
+  name = name.trim();
+  if (!name) { toast('文件夹名称不能为空'); return; }
+  try {
+    await folderApi('/folder/rename', { id: fo.id, name: name });
+    fo.name = name;
+    renderAll();
+    toast('已重命名');
+  } catch (e) { toast(e.message); }
+}
+async function deleteFolderFlow(fo) {
+  if (fo.locked && !fo.unlocked) {
+    toast('这个文件夹已上锁，先解锁再删除');
+    return;
+  }
+  if (!confirm('删除文件夹「' + fo.name + '」？里面的文件不会删，会移回根目录（全部）。')) return;
+  try {
+    await folderApi('/folder/delete', { id: fo.id });
+    FILES.forEach(function (f) { if (f.folder === fo.id) f.folder = ''; });
+    FOLDERS = FOLDERS.filter(function (x) { return x.id !== fo.id; });
+    if (currentFolder === fo.id) currentFolder = '';
+    renderAll();
+    toast('文件夹已删除，文件已移回根目录');
+  } catch (e) { toast(e.message); }
+}
+async function folderPasswordFlow(fo) {
+  var oldPw = '';
+  if (fo.locked) {
+    oldPw = prompt('输入「' + fo.name + '」现在的密码', '');
+    if (oldPw === null) return;
+  }
+  var newPw = prompt(fo.locked
+    ? '输入新密码（至少 4 位）；留空 = 取消密码锁'
+    : '给「' + fo.name + '」设置密码（至少 4 位）。上锁后里面的文件不在主页/媒体/搜索里出现，打开要输密码。', '');
+  if (newPw === null) return;
+  if (newPw && newPw.length < 4) { toast('密码至少 4 位'); return; }
+  if (fo.locked && !newPw && !confirm('取消「' + fo.name + '」的密码锁？里面的文件将恢复在主页/媒体/搜索里可见。')) return;
+  try {
+    await folderApi('/folder/password', { id: fo.id, old: oldPw, new: newPw });
+    fo.locked = !!newPw;
+    fo.unlocked = !!newPw; // 刚设置/改完密码，本会话保持解锁
+    renderAll();
+    toast(newPw ? '🔒 已上锁，本次登录内保持解锁' : '密码锁已取消');
+  } catch (e) { toast(e.message); }
+}
+async function unlockFolderFlow(fo) {
+  var pw = prompt('🔒「' + fo.name + '」已上锁，输入密码解锁（本次登录有效）', '');
+  if (pw === null) return false;
+  try {
+    var j = await folderApi('/folder/unlock', { id: fo.id, password: pw });
+    fo.unlocked = true;
+    // 服务端把该文件夹文件一并返回，合并进列表，不用刷新页面（上传选位置时不丢已选文件）
+    (j.files || []).forEach(function (nf) {
+      if (!FILES.some(function (x) { return x.id === nf.id; })) FILES.push(nf);
+    });
+    FILES.sort(function (a, b) { return b.created - a.created; });
+    renderAll();
+    toast('🔓 已解锁「' + fo.name + '」');
+    return true;
+  } catch (e) { toast(e.message); return false; }
+}
+async function openFolder(fo) {
+  if (fo.locked && !fo.unlocked) {
+    if (!(await unlockFolderFlow(fo))) return;
+  }
+  currentFolder = fo.id;
+  showView('drive');
+  renderAll();
+}
+document.getElementById('folder-new').addEventListener('click', createFolderFlow);
+document.getElementById('folder-back').addEventListener('click', function () {
+  currentFolder = '';
+  renderAll();
+});
+document.getElementById('folder-rename').addEventListener('click', function () {
+  var fo = folderById(currentFolder); if (fo) renameFolderFlow(fo);
+});
+document.getElementById('folder-lock').addEventListener('click', function () {
+  var fo = folderById(currentFolder); if (fo) folderPasswordFlow(fo);
+});
+document.getElementById('folder-delete').addEventListener('click', function () {
+  var fo = folderById(currentFolder); if (fo) deleteFolderFlow(fo);
+});
+document.addEventListener('click', function (e) {
+  var menu = e.target.closest('[data-folder-menu]');
+  if (menu) {
+    e.stopPropagation();
+    var fo = folderById(menu.dataset.folderMenu);
+    if (!fo) return;
+    var act = prompt('文件夹「' + fo.name + '」操作：输入数字\\n1 打开\\n2 重命名\\n3 ' +
+      (fo.locked ? '改/取消密码' : '设置密码锁') + '\\n4 删除文件夹（文件移回根目录）', '1');
+    if (act === '1') openFolder(fo);
+    else if (act === '2') renameFolderFlow(fo);
+    else if (act === '3') folderPasswordFlow(fo);
+    else if (act === '4') deleteFolderFlow(fo);
+    return;
+  }
+  var card = e.target.closest('[data-folder-open]');
+  if (card) {
+    var fo2 = folderById(card.dataset.folderOpen);
+    if (fo2) openFolder(fo2);
+  }
+});
+
+// ---------- 选择存储位置面板（上传 / 移动共用） ----------
+var posMode = ''; // 'upload' | 'move'
+var posFiles = [];
+var posMoveFile = null;
+var posSel = ''; // ''=根目录
+function renderPosList() {
+  var items = [{ id: '', name: '根目录（全部）', sub: '不放进任何文件夹', ico: '☁️' }]
+    .concat(FOLDERS.map(function (fo) {
+      var st = folderStats(fo);
+      return {
+        id: fo.id, ico: fo.locked ? '🔐' : '📁',
+        name: (fo.locked ? '🔒 ' : '') + fo.name,
+        sub: st.count + ' 个文件 · ' + fmtSize(st.size) + (fo.locked && !fo.unlocked ? ' · 点选先解锁' : ''),
+      };
+    }));
+  document.getElementById('pos-list').innerHTML = items.map(function (it) {
+    return '<button type="button" class="pos-item' + (posSel === it.id ? ' sel' : '') + '" data-pos="' + it.id + '">' +
+      '<span class="si">' + it.ico + '</span><span>' + esc(it.name) + '<small>' + esc(it.sub) + '</small></span>' +
+      '<span class="pos-check">✓</span></button>';
+  }).join('');
+}
+function openPosSheet(mode, files, moveFile) {
+  posMode = mode;
+  posFiles = files || [];
+  posMoveFile = moveFile || null;
+  posSel = mode === 'move' ? (moveFile.folder || '') : (currentFolder || '');
+  document.getElementById('pos-title').textContent = mode === 'move' ? '移动到…' : '选择存储位置';
+  document.getElementById('pos-sub').textContent = mode === 'move'
+    ? '把「' + moveFile.name + '」移到选中的位置'
+    : '已选择 ' + posFiles.length + ' 个文件，选好位置点「上传」开始传';
+  document.getElementById('pos-ok').textContent = mode === 'move' ? '移动到这里' : '上传';
+  renderPosList();
+  document.getElementById('pos-mask').classList.add('open');
+  document.getElementById('pos-sheet').classList.add('open');
+}
+function closePosSheet() {
+  document.getElementById('pos-mask').classList.remove('open');
+  document.getElementById('pos-sheet').classList.remove('open');
+  posMode = ''; posFiles = []; posMoveFile = null;
+}
+document.getElementById('pos-cancel').addEventListener('click', function () {
+  if (posMode === 'upload') toast('已取消上传');
+  closePosSheet();
+});
+document.getElementById('pos-mask').addEventListener('click', function () {
+  if (posMode === 'upload') toast('已取消上传');
+  closePosSheet();
+});
+document.getElementById('pos-list').addEventListener('click', async function (e) {
+  var item = e.target.closest('[data-pos]');
+  if (!item) return;
+  var id = item.dataset.pos;
+  if (id) {
+    var fo = folderById(id);
+    if (fo && fo.locked && !fo.unlocked) {
+      if (!(await unlockFolderFlow(fo))) return; // 解锁失败不选中
+    }
+  }
+  posSel = id;
+  renderPosList();
+});
+document.getElementById('pos-new').addEventListener('click', async function () {
+  var fo = await createFolderFlow();
+  if (fo) { posSel = fo.id; renderPosList(); }
+});
+document.getElementById('pos-ok').addEventListener('click', async function () {
+  if (posMode === 'upload') {
+    var files = posFiles, target = posSel;
+    closePosSheet();
+    startUpload(files, target);
+  } else if (posMode === 'move' && posMoveFile) {
+    var f = posMoveFile, dest = posSel;
+    try {
+      await folderApi('/move', { fileId: f.id, folder: dest });
+      f.folder = dest;
+      closePosSheet();
+      renderAll();
+      var fo = dest && folderById(dest);
+      toast(fo ? '已移到「' + fo.name + '」' : '已移到根目录');
+    } catch (e) { toast(e.message); }
+  }
+});
+document.addEventListener('click', function (e) {
+  var mv = e.target.closest('[data-move]');
+  if (!mv) return;
+  var f = FILES.find(function (x) { return x.id === mv.dataset.move; });
+  if (f) openPosSheet('move', null, f);
+});
+
 // ---------- 批量上传（逐个传，各自显示进度） ----------
 var drop = document.getElementById('drop');
 var queue = [];
@@ -1467,7 +1933,13 @@ drop.addEventListener('drop', function (e) {
 function enqueue(fileList) {
   var files = Array.prototype.slice.call(fileList || []);
   if (!files.length) { toast('没有选到文件，请再试一次'); return; }
-  toast('已选择 ' + files.length + ' 个文件，开始上传');
+  // 先即时反馈（iOS 选完不能没反应），再弹「选择存储位置」，选好点上传才真传
+  toast('已选择 ' + files.length + ' 个文件');
+  openPosSheet('upload', files, null);
+}
+function startUpload(files, targetFolder) {
+  var fo = targetFolder && folderById(targetFolder);
+  toast('开始上传 ' + files.length + ' 个文件' + (fo ? '到「' + fo.name + '」' : '到根目录'));
   var box = document.getElementById('uploads');
   box.style.display = 'block';
   files.forEach(function (file) {
@@ -1476,7 +1948,7 @@ function enqueue(fileList) {
     row.innerHTML = '<div class="up-top"><span class="up-name"></span><span class="up-pct">准备上传…</span></div><div class="up-bar"><div class="up-fill"></div></div>';
     row.querySelector('.up-name').textContent = file.name + '（' + fmtSize(file.size) + '）';
     box.appendChild(row);
-    queue.push({ file: file, row: row });
+    queue.push({ file: file, row: row, folder: targetFolder || '' });
   });
   box.scrollIntoView({ behavior: 'smooth', block: 'center' });
   pump();
@@ -1487,13 +1959,13 @@ async function pump() {
   var done = 0, failed = 0;
   while (queue.length) {
     var job = queue.shift();
-    var ok = await uploadOne(job.file, job.row);
+    var ok = await uploadOne(job.file, job.row, job.folder);
     if (ok) done++; else failed++;
   }
   uploading = false;
   if (done) {
     toast('上传完成 ' + done + ' 个' + (failed ? '，失败 ' + failed + ' 个' : ''));
-    try { sessionStorage.setItem('drive-view', currentView); } catch (e) {}
+    try { sessionStorage.setItem('drive-view', currentView); sessionStorage.setItem('drive-folder', currentFolder); } catch (e) {}
     setTimeout(function () { location.reload(); }, 700);
   } else if (failed) {
     toast('上传失败，请检查网络后重试');
@@ -1510,7 +1982,7 @@ function fetchTimeout(url, opts) {
   return fetch(url, opts).then(function (r) { if (timer) clearTimeout(timer); return r; },
     function (e) { if (timer) clearTimeout(timer); throw e; });
 }
-async function uploadOne(file, row) {
+async function uploadOne(file, row, folder) {
   if (file.size > 1073741824) {
     row.classList.add('err');
     setPct(row, 100, '超过 1GB 上限');
@@ -1522,7 +1994,7 @@ async function uploadOne(file, row) {
     var r = await fetchTimeout('/upload-url', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: file.name, type: file.type, size: file.size })
+      body: JSON.stringify({ name: file.name, type: file.type, size: file.size, folder: folder || '' })
     });
     if (!r.ok) throw new Error('url');
     var j = await r.json();
@@ -1531,7 +2003,7 @@ async function uploadOne(file, row) {
     var c = await fetchTimeout('/complete', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ id: j.id, name: file.name, type: file.type, size: file.size })
+      body: JSON.stringify({ id: j.id, name: file.name, type: file.type, size: file.size, folder: folder || '' })
     });
     if (!c.ok) throw new Error('complete');
     setPct(row, 100, '✓ 完成');
@@ -1539,7 +2011,7 @@ async function uploadOne(file, row) {
   } catch (e) {
     setPct(row, 0, '直传失败，改走服务器…');
     toast('直传没成功，正在改走服务器上传');
-    return uploadViaServer(file, row);
+    return uploadViaServer(file, row, folder);
   }
 }
 function putDirect(url, file, row) {
@@ -1561,13 +2033,14 @@ function putDirect(url, file, row) {
     xhr.send(file);
   });
 }
-function uploadViaServer(file, row) {
+function uploadViaServer(file, row, folder) {
   return new Promise(function (resolve) {
     setPct(row, 0, '0%');
     var xhr = new XMLHttpRequest();
     xhr.open('POST', '/upload');
     xhr.setRequestHeader('x-file-name', encodeURIComponent(file.name));
     xhr.setRequestHeader('x-file-type', file.type || 'application/octet-stream');
+    if (folder) xhr.setRequestHeader('x-folder', folder);
     var stall2 = setTimeout(function () { xhr.abort(); }, 60000);
     xhr.upload.onprogress = function (e) {
       clearTimeout(stall2);
@@ -1619,7 +2092,7 @@ function miniTile(f) {
     '<div class="tile-sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.created) + '</div></div></div>';
 }
 function renderHome() {
-  var act = activeFiles();
+  var act = publicFiles();
   var favs = act.filter(function (f) { return f.fav; }).slice(0, 6);
   document.getElementById('home-fav').innerHTML = favs.length
     ? '<div class="recent-grid">' + favs.map(miniTile).join('') + '</div>'
@@ -1630,7 +2103,7 @@ function renderHome() {
     : '<div class="empty"><div class="big">☁️</div>云盘还是空的，点右下角 + 上传第一批照片试试</div>';
 }
 function renderMedia() {
-  var media = activeFiles().filter(function (f) { var k = kind(f); return k === 'image' || k === 'video'; });
+  var media = publicFiles().filter(function (f) { var k = kind(f); return k === 'image' || k === 'video'; });
   var box = document.getElementById('media-list');
   if (!media.length) {
     box.innerHTML = '<div class="empty"><div class="big">🎞️</div>还没有图片和视频</div>';
@@ -1649,7 +2122,7 @@ function renderMedia() {
   }).join('');
 }
 function renderTrash() {
-  var trash = trashFiles().slice().sort(function (a, b) { return b.deleted - a.deleted; });
+  var trash = trashFiles().filter(function (f) { var fo = f.folder && folderById(f.folder); return !(fo && fo.locked && !fo.unlocked); }).slice().sort(function (a, b) { return b.deleted - a.deleted; });
   var box = document.getElementById('trash-list');
   if (!trash.length) {
     box.innerHTML = '<div class="empty"><div class="big">🗑️</div>回收站是空的</div>';
@@ -1732,7 +2205,10 @@ renderAll();
   if (banner && banner.textContent.trim()) { showView('menu'); return; }
   try {
     var v = sessionStorage.getItem('drive-view');
+    var fo = sessionStorage.getItem('drive-folder');
     sessionStorage.removeItem('drive-view');
+    sessionStorage.removeItem('drive-folder');
+    if (fo && folderById(fo)) { currentFolder = fo; renderAll(); }
     if (v && v !== 'home') showView(v);
   } catch (e) {}
 })();
@@ -1767,6 +2243,8 @@ async function handleUpload(req: Request): Promise<Response> {
   if (!rawName || !req.body) return Response.json({ error: "没有收到文件" }, { status: 400 });
   const name = decodeURIComponent(rawName).slice(0, 255);
   const mime = mimeOf(name, req.headers.get("x-file-type"));
+  const target = await resolveTargetFolder(req, req.headers.get("x-folder"));
+  if ("error" in target) return Response.json({ error: target.error }, { status: target.status });
   const declared = Number(req.headers.get("content-length") || 0);
   if (declared > MAX_FILE_SIZE) return Response.json({ error: "文件超过 1GB 上限" }, { status: 413 });
   const id = newId();
@@ -1798,7 +2276,7 @@ async function handleUpload(req: Request): Promise<Response> {
     throw e;
   }
   if (!(await s3.file(id).exists())) return Response.json({ error: "文件保存失败，请重试" }, { status: 500 });
-  await sql`INSERT INTO file_meta (id, name, mime, size) VALUES (${id}, ${name}, ${mime}, ${size})`;
+  await sql`INSERT INTO file_meta (id, name, mime, size, folder) VALUES (${id}, ${name}, ${mime}, ${size}, ${target.folder})`;
   return Response.json({ id });
 }
 
@@ -1806,10 +2284,12 @@ async function handleUpload(req: Request): Promise<Response> {
 // 不经过服务器转发，绕开平台「60 秒内必须开始返回」的限制，大文件也能慢慢传完。
 // 通行证只能登录后领取，且只对这一个新文件 id 有效、1 小时过期。
 async function handleUploadUrl(req: Request): Promise<Response> {
-  const body = (await req.json().catch(() => ({}))) as { name?: string; type?: string; size?: number };
+  const body = (await req.json().catch(() => ({}))) as { name?: string; type?: string; size?: number; folder?: string };
   const name = (body.name ?? "").trim();
   const size = Number(body.size ?? 0);
   if (!name || !(size >= 0)) return Response.json({ error: "缺少文件信息" }, { status: 400 });
+  const target = await resolveTargetFolder(req, body.folder);
+  if ("error" in target) return Response.json({ error: target.error }, { status: target.status });
   if (size > MAX_FILE_SIZE) return Response.json({ error: `文件太大了，单个文件上限 ${fmtSize(MAX_FILE_SIZE)}` }, { status: 413 });
   const id = newId();
   const url = s3.presign(id, { method: "PUT", expiresIn: 3600 });
@@ -1818,10 +2298,12 @@ async function handleUploadUrl(req: Request): Promise<Response> {
 
 // 直传完成后浏览器回来登记：确认文件真的在桶里，再把信息写进数据库
 async function handleComplete(req: Request): Promise<Response> {
-  const body = (await req.json().catch(() => ({}))) as { id?: string; name?: string; type?: string; size?: number };
+  const body = (await req.json().catch(() => ({}))) as { id?: string; name?: string; type?: string; size?: number; folder?: string };
   const id = (body.id ?? "").trim();
   const name = (body.name ?? "").trim().slice(0, 255);
   if (!ID_RE.test(id) || !name) return Response.json({ error: "缺少文件信息" }, { status: 400 });
+  const target = await resolveTargetFolder(req, body.folder);
+  if ("error" in target) return Response.json({ error: target.error }, { status: target.status });
   const obj = s3.file(id);
   if (!(await obj.exists())) return Response.json({ error: "文件还没传完" }, { status: 400 });
   const size = obj.size > 0 ? obj.size : Number(body.size ?? 0);
@@ -1830,7 +2312,7 @@ async function handleComplete(req: Request): Promise<Response> {
     return Response.json({ error: "文件超过 1GB 上限" }, { status: 413 });
   }
   const rows = (await sql`
-    INSERT INTO file_meta (id, name, mime, size) VALUES (${id}, ${name}, ${mimeOf(name, body.type)}, ${size})
+    INSERT INTO file_meta (id, name, mime, size, folder) VALUES (${id}, ${name}, ${mimeOf(name, body.type)}, ${size}, ${target.folder})
     ON CONFLICT (id) DO NOTHING RETURNING id
   `) as { id: string }[];
   if (rows.length === 0) return Response.json({ error: "文件已登记" }, { status: 409 });
@@ -1840,6 +2322,8 @@ async function handleComplete(req: Request): Promise<Response> {
 // ---------- 查看 / 下载（都必须登录，路由层已拦截） ----------
 async function handleFile(id: string, req: Request, inline: boolean): Promise<Response> {
   if (!ID_RE.test(id)) return new Response("文件不存在", { status: 404 });
+  // 上锁文件夹未解锁：直接猜链接查看/下载也拒绝（服务端校验）
+  if (await fileLockedFor(req, id)) return new Response("这个文件在上锁文件夹里，先解锁再查看", { status: 403 });
   const rows = (await sql`SELECT name, mime, size FROM file_meta WHERE id = ${id}`) as {
     name: string;
     mime: string;
@@ -1893,27 +2377,120 @@ async function handleFile(id: string, req: Request, inline: boolean): Promise<Re
 }
 
 // 删除先进回收站（软删除，只打标记，桶文件不动），彻底删除才真删
-async function handleDelete(id: string): Promise<Response> {
+async function handleDelete(id: string, req: Request): Promise<Response> {
   if (!ID_RE.test(id)) return Response.json({ error: "文件不存在" }, { status: 404 });
+  if (await fileLockedFor(req, id)) return Response.json({ error: "这个文件在上锁文件夹里，先解锁再操作" }, { status: 403 });
   await sql`UPDATE file_meta SET deleted_at = now() WHERE id = ${id}`;
   return Response.json({ ok: true });
 }
-async function handleRestore(id: string): Promise<Response> {
+async function handleRestore(id: string, req: Request): Promise<Response> {
   if (!ID_RE.test(id)) return Response.json({ error: "文件不存在" }, { status: 404 });
+  if (await fileLockedFor(req, id)) return Response.json({ error: "这个文件在上锁文件夹里，先解锁再操作" }, { status: 403 });
   await sql`UPDATE file_meta SET deleted_at = NULL WHERE id = ${id}`;
   return Response.json({ ok: true });
 }
-async function handlePurge(id: string): Promise<Response> {
+async function handlePurge(id: string, req: Request): Promise<Response> {
   if (!ID_RE.test(id)) return Response.json({ error: "文件不存在" }, { status: 404 });
+  if (await fileLockedFor(req, id)) return Response.json({ error: "这个文件在上锁文件夹里，先解锁再操作" }, { status: 403 });
   await sql`DELETE FROM file_meta WHERE id = ${id}`;
   await s3.delete(id);
   return Response.json({ ok: true });
 }
-async function handleFav(id: string): Promise<Response> {
+async function handleFav(id: string, req: Request): Promise<Response> {
   if (!ID_RE.test(id)) return Response.json({ error: "文件不存在" }, { status: 404 });
+  if (await fileLockedFor(req, id)) return Response.json({ error: "这个文件在上锁文件夹里，先解锁再操作" }, { status: 403 });
   const rows = (await sql`UPDATE file_meta SET fav = NOT fav WHERE id = ${id} RETURNING fav`) as { fav: boolean }[];
   if (!rows.length) return Response.json({ error: "文件不存在" }, { status: 404 });
   return Response.json({ ok: true, fav: !!rows[0]!.fav });
+}
+
+// ---------- 文件夹（新建/重命名/删除/密码锁/解锁/移动） ----------
+async function handleFolderCreate(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { name?: string };
+  const name = (body.name ?? "").trim().slice(0, 60);
+  if (!name) return Response.json({ error: "文件夹名称不能为空" }, { status: 400 });
+  const id = newId();
+  await sql`INSERT INTO folders (id, name) VALUES (${id}, ${name})`;
+  return Response.json({ id, name });
+}
+async function handleFolderRename(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { id?: string; name?: string };
+  const folder = await getFolder((body.id ?? "").trim());
+  const name = (body.name ?? "").trim().slice(0, 60);
+  if (!folder) return Response.json({ error: "文件夹不存在" }, { status: 404 });
+  if (!name) return Response.json({ error: "文件夹名称不能为空" }, { status: 400 });
+  await sql`UPDATE folders SET name = ${name} WHERE id = ${folder.id}`;
+  return Response.json({ ok: true });
+}
+async function handleFolderDelete(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { id?: string };
+  const folder = await getFolder((body.id ?? "").trim());
+  if (!folder) return Response.json({ error: "文件夹不存在" }, { status: 404 });
+  // 上锁未解锁不能删（删了文件移回根目录等于变相解锁）
+  if (folder.pw_hash && !unlockedIds(req, [folder]).has(folder.id))
+    return Response.json({ error: "这个文件夹已上锁，先解锁再删除" }, { status: 403 });
+  await sql`UPDATE file_meta SET folder = NULL WHERE folder = ${folder.id}`;
+  await sql`DELETE FROM folders WHERE id = ${folder.id}`;
+  return Response.json({ ok: true });
+}
+async function handleFolderPassword(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { id?: string; old?: string; new?: string };
+  const folder = await getFolder((body.id ?? "").trim());
+  if (!folder) return Response.json({ error: "文件夹不存在" }, { status: 404 });
+  const newPw = body.new ?? "";
+  if (folder.pw_hash && folderPwHash(folder.id, body.old ?? "") !== folder.pw_hash)
+    return Response.json({ error: "现在的密码不对" }, { status: 403 });
+  if (newPw && newPw.length < 4) return Response.json({ error: "密码至少 4 位" }, { status: 400 });
+  const pwHash = newPw ? folderPwHash(folder.id, newPw) : null;
+  await sql`UPDATE folders SET pw_hash = ${pwHash} WHERE id = ${folder.id}`;
+  // 设置/改密码后本会话保持解锁；取消密码则清掉该文件夹标记
+  const folders = await listFolders();
+  const updated = folders.find((f) => f.id === folder.id) ?? null;
+  const entries = nextUnlockEntries(req, folders, folder.id, pwHash ? updated : null);
+  return Response.json(
+    { ok: true, locked: !!pwHash },
+    { headers: { "set-cookie": unlockCookie(req, entries) } },
+  );
+}
+async function handleFolderUnlock(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { id?: string; password?: string };
+  const folder = await getFolder((body.id ?? "").trim());
+  if (!folder) return Response.json({ error: "文件夹不存在" }, { status: 404 });
+  if (!folder.pw_hash) return Response.json({ ok: true, files: [] });
+  const ip = clientIp(req) + ":folder:" + folder.id;
+  const rec = loginFails.get(ip);
+  if (rec && rec.until > Date.now()) return Response.json({ error: "密码错太多次了，请 10 分钟后再试" }, { status: 429 });
+  if (folderPwHash(folder.id, body.password ?? "") !== folder.pw_hash) {
+    const count = (rec?.count ?? 0) + 1;
+    loginFails.set(ip, { count, until: count >= 10 ? Date.now() + 10 * 60 * 1000 : 0 });
+    return Response.json({ error: "密码不对，再试一次" }, { status: 403 });
+  }
+  loginFails.delete(ip);
+  const folders = await listFolders();
+  const entries = nextUnlockEntries(req, folders, folder.id, folder);
+  // 把该文件夹文件一并返回，页面合并进列表不用刷新（上传选位置时不丢已选文件）
+  const rows = (await sql`
+    SELECT id, name, mime, size, created_at, fav, deleted_at, folder FROM file_meta
+    WHERE folder = ${folder.id} ORDER BY created_at DESC
+  `) as FileRow[];
+  const files = rows.map((f) => ({
+    id: f.id, name: f.name, mime: f.mime, size: Number(f.size),
+    created: new Date(f.created_at).getTime(), fav: !!f.fav,
+    deleted: f.deleted_at ? new Date(f.deleted_at).getTime() : 0, folder: f.folder || "",
+  }));
+  return Response.json({ ok: true, files }, { headers: { "set-cookie": unlockCookie(req, entries) } });
+}
+async function handleMove(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { fileId?: string; folder?: string };
+  const fileId = (body.fileId ?? "").trim();
+  if (!ID_RE.test(fileId)) return Response.json({ error: "文件不存在" }, { status: 404 });
+  if (await fileLockedFor(req, fileId))
+    return Response.json({ error: "这个文件在上锁文件夹里，先解锁再操作" }, { status: 403 });
+  const target = await resolveTargetFolder(req, body.folder);
+  if ("error" in target) return Response.json({ error: target.error }, { status: target.status });
+  const rows = (await sql`UPDATE file_meta SET folder = ${target.folder} WHERE id = ${fileId} RETURNING id`) as { id: string }[];
+  if (!rows.length) return Response.json({ error: "文件不存在" }, { status: 404 });
+  return Response.json({ ok: true });
 }
 
 // ---------- 路由：除登录/首次设密码外，全部要求登录 ----------
@@ -1960,7 +2537,7 @@ Bun.serve({
         return Response.json({ error: "需要先登录" }, { status: 401 });
       }
 
-      if (req.method === "GET" && path === "/") return await renderHome(url);
+      if (req.method === "GET" && path === "/") return await renderHome(req, url);
       if (req.method === "POST" && path === "/change-password") return await handleChangePassword(req);
       if (req.method === "POST" && path === "/upload") return await handleUpload(req);
       if (req.method === "POST" && path === "/upload-url") return await handleUploadUrl(req);
@@ -1969,10 +2546,16 @@ Bun.serve({
         return await handleFile(path.slice(6), req, true);
       if ((req.method === "GET" || req.method === "HEAD") && path.startsWith("/download/"))
         return await handleFile(path.slice(10), req, false);
-      if (req.method === "POST" && path.startsWith("/delete/")) return await handleDelete(path.slice(8));
-      if (req.method === "POST" && path.startsWith("/restore/")) return await handleRestore(path.slice(9));
-      if (req.method === "POST" && path.startsWith("/purge/")) return await handlePurge(path.slice(7));
-      if (req.method === "POST" && path.startsWith("/fav/")) return await handleFav(path.slice(5));
+      if (req.method === "POST" && path.startsWith("/delete/")) return await handleDelete(path.slice(8), req);
+      if (req.method === "POST" && path.startsWith("/restore/")) return await handleRestore(path.slice(9), req);
+      if (req.method === "POST" && path.startsWith("/purge/")) return await handlePurge(path.slice(7), req);
+      if (req.method === "POST" && path.startsWith("/fav/")) return await handleFav(path.slice(5), req);
+      if (req.method === "POST" && path === "/folder/create") return await handleFolderCreate(req);
+      if (req.method === "POST" && path === "/folder/rename") return await handleFolderRename(req);
+      if (req.method === "POST" && path === "/folder/delete") return await handleFolderDelete(req);
+      if (req.method === "POST" && path === "/folder/password") return await handleFolderPassword(req);
+      if (req.method === "POST" && path === "/folder/unlock") return await handleFolderUnlock(req);
+      if (req.method === "POST" && path === "/move") return await handleMove(req);
       // 旧版分享链接（/f/、/unlock/、/set-file-password/、/set-password）已全部移除，统一 404
       return new Response("Not Found", { status: 404 });
     } catch (e) {
