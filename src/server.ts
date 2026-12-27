@@ -909,31 +909,33 @@ ${THEME_HEAD}
   .v-count { text-align: center; color: rgba(255,255,255,.6); font-size: 12.5px; padding: 11px; letter-spacing: 1px; }
 
   /* ===== MEGA 式结构：底部胶囊导航 / FAB / 主页 / 菜单 ===== */
-  .wrap { padding-bottom: 118px; }
+  .wrap { padding-bottom: 136px; }
   .view { display: none; }
   .view.on { display: block; animation: fadein .22s ease; }
   @keyframes fadein { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: none; } }
   .bottom-nav {
     position: fixed; left: 50%; transform: translateX(-50%);
     bottom: calc(14px + env(safe-area-inset-bottom)); z-index: 60;
-    display: flex; gap: 2px; padding: 6px;
+    width: min(520px, calc(100vw - 24px)); box-sizing: border-box;
+    display: flex; gap: 4px; padding: 6px;
     background: var(--card-soft); backdrop-filter: blur(18px) saturate(1.5);
     -webkit-backdrop-filter: blur(18px) saturate(1.5);
     border: 1px solid var(--border); border-radius: 999px;
     box-shadow: 0 16px 40px var(--shadow-card-hover), 0 4px 14px var(--shadow-card);
   }
   .nav-item {
+    flex: 1 1 0; min-width: 0;
     border: 0; background: transparent; cursor: pointer; color: var(--muted);
-    display: flex; flex-direction: column; align-items: center; gap: 1px;
-    padding: 7px 20px 6px; border-radius: 999px; font-size: 11px; line-height: 1.25;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+    padding: 7px 0 6px; border-radius: 999px; font-size: 11.5px; line-height: 1.25;
+    white-space: nowrap;
     transition: all .16s;
   }
-  .nav-item .ni { font-size: 19px; line-height: 1.15; filter: grayscale(.35); opacity: .8; }
+  .nav-item .ni { font-size: 18px; line-height: 1.15; filter: grayscale(.35); opacity: .8; }
   .nav-item.on { background: var(--grad-tab); color: #fff; font-weight: 600; box-shadow: 0 6px 16px var(--shadow-accent); }
   .nav-item.on .ni { filter: none; opacity: 1; }
-  @media (max-width: 560px) { .nav-item { padding: 6px 15px 5px; } }
   #fab {
-    position: fixed; right: 18px; bottom: calc(96px + env(safe-area-inset-bottom)); z-index: 61;
+    position: fixed; right: 18px; bottom: calc(104px + env(safe-area-inset-bottom)); z-index: 61;
     width: 56px; height: 56px; border-radius: 50%; border: 0; cursor: pointer;
     background: var(--grad-btn); color: #fff; font-size: 30px; font-weight: 300; line-height: 1;
     box-shadow: 0 14px 32px var(--shadow-accent);
