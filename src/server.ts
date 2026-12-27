@@ -34,6 +34,9 @@ await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ`
 // 文件夹：file_meta.folder 存文件夹 id（NULL=根目录，旧文件默认根目录）；
 // 文件夹元数据单独一张表，pw_hash 非空即上锁（加密空间），只存哈希不存明文。
 await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS folder TEXT`;
+// 分片大文件（>900MB）：parts 存分片清单 JSON [{key,size}...]，桶里每片一个对象；
+// 普通文件 parts 为 NULL，行为与以前完全一致。
+await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS parts TEXT`;
 await sql`
   CREATE TABLE IF NOT EXISTS folders (
     id TEXT PRIMARY KEY,
@@ -134,13 +137,33 @@ const ID_RE = /^[a-z0-9]{1,64}$/;
 
 type FileRow = {
   id: string; name: string; mime: string; size: number; created_at: string;
-  fav: boolean; deleted_at: string | null; folder: string | null;
+  fav: boolean; deleted_at: string | null; folder: string | null; parts: string | null;
 };
 
 async function listFiles(): Promise<FileRow[]> {
   return (await sql`
-    SELECT id, name, mime, size, created_at, fav, deleted_at, folder FROM file_meta ORDER BY created_at DESC
+    SELECT id, name, mime, size, created_at, fav, deleted_at, folder, parts FROM file_meta ORDER BY created_at DESC
   `) as FileRow[];
+}
+
+// 分片清单解析：损坏/缺失一律当普通文件处理，不让一条坏数据拖垮整页
+type PartInfo = { key: string; size: number };
+const PART_KEY_RE = /^chunk[a-z0-9]{10}$/;
+function parseParts(raw: string | null): PartInfo[] | null {
+  if (!raw) return null;
+  try {
+    const arr = JSON.parse(raw) as unknown;
+    if (!Array.isArray(arr) || !arr.length) return null;
+    const out: PartInfo[] = [];
+    for (const p of arr) {
+      const o = (p ?? {}) as Record<string, unknown>;
+      const key = String(o.key ?? "");
+      const size = Number(o.size ?? 0);
+      if (!PART_KEY_RE.test(key) || !(size > 0)) return null;
+      out.push({ key, size });
+    }
+    return out;
+  } catch { return null; }
 }
 
 type FolderRow = { id: string; name: string; pw_hash: string | null; created_at: string };
@@ -707,6 +730,7 @@ async function renderHome(req: Request, url: URL): Promise<Response> {
     fav: !!f.fav,
     deleted: f.deleted_at ? new Date(f.deleted_at).getTime() : 0,
     folder: f.folder || "",
+    chunked: !!parseParts(f.parts),
   }));
   // 文件夹卡片要显示文件数/大小（含上锁文件夹，只给汇总不给文件明细；回收站不计入）
   const folderData = folders.map((fo) => {
@@ -1268,7 +1292,7 @@ ${THEME_HEAD}
     </div>
     <div id="drop">
       <div class="big">⬆️ 点击选择，或把文件拖到这里</div>
-      <div class="small">可一次多选照片、视频、文件 · 单个上限 1GB（建议 100MB 以内更快更稳）</div>
+      <div class="small">可一次多选照片、视频、文件 · 超过 900MB 的大文件会自动分片上传（上限约 20GB，下载后观看）</div>
     </div>
     <div class="toolbar">
       <button class="tab on" data-f="all">全部</button>
@@ -1520,7 +1544,10 @@ function selCls(f) { return (selectMode && selected[f.id]) ? ' selected' : ''; }
 function tileHtml(f) {
   var k = kind(f);
   var thumb;
-  if (k === 'image') {
+  if (f.chunked) {
+    // 分片大文件没有缩略图，用图标 + 角标
+    thumb = '<div class="noimg">' + (k === 'video' ? '🎬' : k === 'image' ? '🖼️' : icon(f)) + '</div><div class="play">大文件</div>';
+  } else if (k === 'image') {
     thumb = '<img loading="lazy" draggable="false" src="/view/' + f.id + '" alt="" onerror="this.outerHTML=\\'<div class=noimg>🖼️</div>\\'">';
   } else {
     thumb = '<video preload="metadata" muted playsinline src="/view/' + f.id + '#t=0.1"></video><div class="play">▶</div>';
@@ -1629,7 +1656,13 @@ function showCurrent() {
   var k = kind(f);
   var url = '/view/' + f.id;
   var media = document.getElementById('v-media');
-  if (k === 'image') media.innerHTML = '<img src="' + url + '" alt="">';
+  if (f.chunked) {
+    media.innerHTML = '<div style="color:#fff;text-align:center;padding:40px 24px;line-height:1.9">' +
+      '<div style="font-size:52px">' + (k === 'video' ? '🎬' : '📦') + '</div>' +
+      '<div style="font-size:17px;font-weight:600">大文件（' + fmtSize(f.size) + '），下载后观看</div>' +
+      '<div style="opacity:.75;font-size:13px">超过 1GB 的文件分片保存，不能在线播放；点右上角「下载」拼回完整文件。文件很大时建议用电脑下载，手机下载请保持页面打开。</div></div>';
+  }
+  else if (k === 'image') media.innerHTML = '<img src="' + url + '" alt="">';
   else if (k === 'video') media.innerHTML = '<video src="' + url + '" controls playsinline autoplay></video>';
   else if (k === 'audio') media.innerHTML = '<audio src="' + url + '" controls autoplay></audio>';
   else media.innerHTML = '<iframe src="' + url + '"></iframe>';
@@ -1741,11 +1774,7 @@ document.getElementById('act-body').addEventListener('click', function (e) {
   else if (act === 'select') enterSelect(f.id);
   else if (act === 'fav') toggleFav(f);
   else if (act === 'save') saveToPhotos(f);
-  else if (act === 'download') {
-    var a = document.createElement('a');
-    a.href = '/download/' + f.id; a.download = f.name;
-    document.body.appendChild(a); a.click(); a.remove();
-  }
+  else if (act === 'download') downloadFile(f);
   else if (act === 'rename') renameFileFlow(f);
   else if (act === 'move') openPosSheet('move', null, f);
   else if (act === 'delete') deleteFile(f, false);
@@ -1811,11 +1840,7 @@ document.getElementById('batch-ops').addEventListener('click', async function (e
   if (act === 'download') {
     toast('开始下载 ' + list.length + ' 个文件');
     list.forEach(function (f, i) {
-      setTimeout(function () {
-        var a = document.createElement('a');
-        a.href = '/download/' + f.id; a.download = f.name;
-        document.body.appendChild(a); a.click(); a.remove();
-      }, i * 450);
+      setTimeout(function () { downloadFile(f); }, i * 450);
     });
     exitSelect();
   } else if (act === 'move') {
@@ -1993,6 +2018,79 @@ document.addEventListener('click', function (e) {
     if (f) deleteFile(f, false);
   }
 });
+// ---------- 下载（分片文件浏览器逐片拼接，失败回退服务端拼接下载） ----------
+function anchorDownload(f) {
+  var a = document.createElement('a');
+  a.href = '/download/' + f.id; a.download = f.name;
+  document.body.appendChild(a); a.click(); a.remove();
+}
+async function fetchParts(f) {
+  var r = await fetch('/parts/' + f.id);
+  var j = await r.json().catch(function () { return {}; });
+  if (!r.ok) throw new Error(j.error || '取分片失败');
+  return j;
+}
+// 逐片拉取拼成 Blob（保存到相册用；大文件吃内存，调用方先提醒）
+async function assembleBlob(f, onPct) {
+  var info = await fetchParts(f);
+  var bufs = [], done = 0;
+  for (var i = 0; i < info.parts.length; i++) {
+    var r = await fetch(info.parts[i].url);
+    if (!r.ok) throw new Error('第 ' + (i + 1) + ' 片下载失败');
+    bufs.push(await r.arrayBuffer());
+    done += info.parts[i].size;
+    if (onPct) onPct(Math.round(done / info.size * 100));
+  }
+  return new Blob(bufs, { type: f.mime || info.mime || 'application/octet-stream' });
+}
+async function downloadChunked(f) {
+  try {
+    var info = await fetchParts(f);
+    // 桌面 Chrome/Edge：流式写盘，不占内存，多大都稳
+    if (window.showSaveFilePicker) {
+      var handle = await window.showSaveFilePicker({ suggestedName: f.name });
+      var writable = await handle.createWritable();
+      var done = 0;
+      for (var i = 0; i < info.parts.length; i++) {
+        var r = await fetch(info.parts[i].url);
+        if (!r.ok || !r.body) throw new Error('第 ' + (i + 1) + ' 片下载失败');
+        await r.body.pipeTo(writable, { preventClose: true });
+        done += info.parts[i].size;
+        toast('正在下载「' + f.name + '」' + Math.round(done / info.size * 100) + '%，别关页面');
+      }
+      await writable.close();
+      toast('下载完成 ✓');
+      return;
+    }
+    // 手机/其他浏览器：内存拼接，太大了先提醒，可改走系统下载
+    if (f.size > 1610612736 && !confirm('这个文件 ' + fmtSize(f.size) + '，在手机浏览器里拼接可能失败或闪退，建议用电脑下载。\\n点「确定」继续拼接，点「取消」改用系统下载到「文件」。')) {
+      anchorDownload(f);
+      toast('已开始系统下载');
+      return;
+    }
+    toast('正在拼接下载「' + f.name + '」，别关页面…');
+    var blob = await assembleBlob(f, function (p) { toast('正在下载「' + f.name + '」' + p + '%，别关页面'); });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url; a.download = f.name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+    toast('下载完成 ✓');
+  } catch (e) {
+    if (e && e.name === 'AbortError') return; // 用户在保存对话框点了取消
+    anchorDownload(f);
+    toast('拼接下载没成功，已改用系统下载');
+  }
+}
+function downloadFile(f) {
+  if (f.chunked) downloadChunked(f);
+  else anchorDownload(f);
+}
+document.getElementById('v-dl').addEventListener('click', function (e) {
+  var f = viewList[viewIdx];
+  if (f && f.chunked) { e.preventDefault(); downloadChunked(f); }
+});
+
 // ---------- 保存到相册（Web Share 优先，下载回退） ----------
 function savePref(kindName) {
   try { return localStorage.getItem('drive-save-' + kindName) !== '0'; } catch (e) { return true; }
@@ -2015,9 +2113,19 @@ async function saveToPhotos(f) {
   if (prefOn && navigator.share && navigator.canShare) {
     try {
       toast('正在准备文件…');
-      var r = await fetch('/view/' + f.id);
-      if (!r.ok) throw new Error('fetch');
-      var blob = await r.blob();
+      var blob;
+      if (f.chunked) {
+        // 分片文件先逐片拼好再分享；太大时内存拼接可能闪退，先提醒
+        if (f.size > 1610612736 && !confirm('这个文件 ' + fmtSize(f.size) + '，拼接保存到相册可能失败，建议先下载到「文件」或用电脑。\\n点「确定」继续拼接，点「取消」改下载。')) {
+          downloadFile(f);
+          return;
+        }
+        blob = await assembleBlob(f, function (p) { toast('正在拼接「' + f.name + '」' + p + '%，别关页面'); });
+      } else {
+        var r = await fetch('/view/' + f.id);
+        if (!r.ok) throw new Error('fetch');
+        blob = await r.blob();
+      }
       var file = new File([blob], f.name, { type: f.mime || blob.type });
       if (navigator.canShare({ files: [file] })) {
         await navigator.share({ files: [file] });
@@ -2029,12 +2137,7 @@ async function saveToPhotos(f) {
       // 其他失败走下载回退
     }
   }
-  var a = document.createElement('a');
-  a.href = '/download/' + f.id;
-  a.download = f.name;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
+  downloadFile(f);
   toast(prefOn ? '这台设备不支持直接存相册，已改为下载到文件' : '已开始下载到文件');
 }
 document.addEventListener('click', function (e) {
@@ -2392,12 +2495,10 @@ function fetchTimeout(url, opts) {
   return fetch(url, opts).then(function (r) { if (timer) clearTimeout(timer); return r; },
     function (e) { if (timer) clearTimeout(timer); throw e; });
 }
+var CHUNK_THRESHOLD = 900 * 1024 * 1024; // 超过 900MB 走分片（单对象上限约 1GB，留余量）
+var CHUNK_SIZE = 200 * 1024 * 1024; // 每片约 200MB
 async function uploadOne(file, row, folder) {
-  if (file.size > 1073741824) {
-    row.classList.add('err');
-    setPct(row, 100, '超过 1GB 上限');
-    return false;
-  }
+  if (file.size > CHUNK_THRESHOLD) return uploadChunked(file, row, folder);
   setPct(row, 2, '连接中…');
   try {
     // 直传桶：先向服务器要临时通行证，再把文件直接传进桶，绕开平台 60 秒限制
@@ -2408,7 +2509,10 @@ async function uploadOne(file, row, folder) {
     });
     if (!r.ok) throw new Error('url');
     var j = await r.json();
-    await putDirect(j.url, file, row);
+    await putDirect(j.url, file, function (loaded, total) {
+      if (total) { var p = Math.round(loaded / total * 100); setPct(row, p, p + '%'); }
+      else setPct(row, 50, '上传中…');
+    });
     setPct(row, 99, '登记中…');
     var c = await fetchTimeout('/complete', {
       method: 'POST',
@@ -2424,7 +2528,74 @@ async function uploadOne(file, row, folder) {
     return uploadViaServer(file, row, folder);
   }
 }
-function putDirect(url, file, row) {
+// 大文件分片上传：切成约 200MB 一片逐片直传，进度按总字节算；
+// 某片失败只重试该片（最多 3 次），最终失败清理已传分片，不留垃圾占空间
+async function uploadChunked(file, row, folder) {
+  var totalParts = Math.ceil(file.size / CHUNK_SIZE);
+  if (totalParts > 100) {
+    row.classList.add('err');
+    setPct(row, 100, '文件太大了（上限约 20GB）');
+    return false;
+  }
+  var parts = [];
+  var doneBytes = 0;
+  setPct(row, 1, '大文件分片上传（共 ' + totalParts + ' 片）…');
+  try {
+    for (var i = 0; i < totalParts; i++) {
+      var start = i * CHUNK_SIZE;
+      var blob = file.slice(start, Math.min(start + CHUNK_SIZE, file.size));
+      var part = null;
+      var lastErr = null;
+      for (var attempt = 0; attempt < 3 && !part; attempt++) {
+        try {
+          var r = await fetchTimeout('/upload-url', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ name: file.name, type: file.type, size: blob.size, folder: folder || '', chunk: true })
+          });
+          if (!r.ok) throw new Error('url');
+          var j = await r.json();
+          var base = doneBytes;
+          await putDirect(j.url, blob, function (loaded, total) {
+            var p = Math.round((base + loaded) / file.size * 100);
+            setPct(row, p, p + '%（第 ' + (i + 1) + '/' + totalParts + ' 片）');
+          });
+          part = { key: j.id, size: blob.size };
+        } catch (e) {
+          lastErr = e;
+          if (attempt < 2) setPct(row, Math.round(doneBytes / file.size * 100), '第 ' + (i + 1) + ' 片没传上，重试中…');
+        }
+      }
+      if (!part) throw lastErr || new Error('chunk');
+      parts.push(part);
+      doneBytes += blob.size;
+    }
+    setPct(row, 99, '登记中…');
+    var c = await fetchTimeout('/complete-chunked', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: file.name, type: file.type, size: file.size, folder: folder || '', parts: parts })
+    });
+    if (!c.ok) {
+      var cj = await c.json().catch(function () { return {}; });
+      throw new Error(cj.error || '登记失败');
+    }
+    setPct(row, 100, '✓ 完成（大文件，下载后观看）');
+    return true;
+  } catch (e) {
+    // 清理已传分片（尽力，失败也不挡报错）
+    if (parts.length) {
+      fetch('/chunk-cleanup', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ keys: parts.map(function (p) { return p.key; }) })
+      }).catch(function () {});
+    }
+    row.classList.add('err');
+    setPct(row, 100, '上传失败：' + (e && e.message ? e.message : '网络问题') + '，请重试');
+    return false;
+  }
+}
+function putDirect(url, file, onProgress) {
   return new Promise(function (resolve, reject) {
     var xhr = new XMLHttpRequest();
     xhr.open('PUT', url);
@@ -2432,10 +2603,7 @@ function putDirect(url, file, row) {
     xhr.upload.onprogress = function (e) {
       clearTimeout(stall);
       stall = setTimeout(function () { xhr.abort(); reject(new Error('stall')); }, 45000);
-      if (e.lengthComputable) {
-        var p = Math.round(e.loaded / e.total * 100);
-        setPct(row, p, p + '%');
-      } else setPct(row, 50, '上传中…');
+      if (onProgress) onProgress(e.loaded, e.lengthComputable ? e.total : 0);
     };
     xhr.onload = function () { clearTimeout(stall); if (xhr.status >= 200 && xhr.status < 300) resolve(); else reject(new Error('put')); };
     xhr.onerror = function () { clearTimeout(stall); reject(new Error('put')); };
@@ -2492,7 +2660,8 @@ function uploadViaServer(file, row, folder) {
 function miniTile(f) {
   var k = kind(f);
   var thumb;
-  if (k === 'image') thumb = '<img loading="lazy" draggable="false" src="/view/' + f.id + '" alt="" onerror="this.outerHTML=\\'<div class=noimg>🖼️</div>\\'">';
+  if (f.chunked) thumb = '<div class="noimg">' + (k === 'video' ? '🎬' : k === 'image' ? '🖼️' : icon(f)) + '</div><div class="play">大文件</div>';
+  else if (k === 'image') thumb = '<img loading="lazy" draggable="false" src="/view/' + f.id + '" alt="" onerror="this.outerHTML=\\'<div class=noimg>🖼️</div>\\'">';
   else if (k === 'video') thumb = '<video preload="metadata" muted playsinline src="/view/' + f.id + '#t=0.1"></video><div class="play">▶</div>';
   else thumb = '<div class="noimg">' + icon(f) + '</div>';
   var open = (k !== 'file') ? ' data-open="' + f.id + '"' : '';
@@ -3140,16 +3309,91 @@ async function handleUpload(req: Request): Promise<Response> {
 // 不经过服务器转发，绕开平台「60 秒内必须开始返回」的限制，大文件也能慢慢传完。
 // 通行证只能登录后领取，且只对这一个新文件 id 有效、1 小时过期。
 async function handleUploadUrl(req: Request): Promise<Response> {
-  const body = (await req.json().catch(() => ({}))) as { name?: string; type?: string; size?: number; folder?: string };
+  const body = (await req.json().catch(() => ({}))) as { name?: string; type?: string; size?: number; folder?: string; chunk?: boolean };
   const name = (body.name ?? "").trim();
   const size = Number(body.size ?? 0);
   if (!name || !(size >= 0)) return Response.json({ error: "缺少文件信息" }, { status: 400 });
   const target = await resolveTargetFolder(req, body.folder);
   if ("error" in target) return Response.json({ error: target.error }, { status: target.status });
   if (size > MAX_FILE_SIZE) return Response.json({ error: `文件太大了，单个文件上限 ${fmtSize(MAX_FILE_SIZE)}` }, { status: 413 });
-  const id = newId();
+  // 分片的 key 带 chunk 前缀，清理孤儿分片时只认这个前缀，碰不到普通文件
+  const id = body.chunk ? "chunk" + newId() : newId();
   const url = s3.presign(id, { method: "PUT", expiresIn: 3600 });
   return Response.json({ id, url });
+}
+
+// 分片全部传完后登记为一个文件条目：逐片核对桶里真实大小，总和必须等于原文件大小
+const MAX_PARTS = 100; // 100 片 × 200MB ≈ 20GB 上限
+async function handleCompleteChunked(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as {
+    name?: string; type?: string; size?: number; folder?: string; parts?: unknown;
+  };
+  const name = (body.name ?? "").trim().slice(0, 255);
+  const size = Number(body.size ?? 0);
+  if (!name || !(size > 0) || !Array.isArray(body.parts) || body.parts.length < 2 || body.parts.length > MAX_PARTS)
+    return Response.json({ error: "缺少文件信息" }, { status: 400 });
+  const target = await resolveTargetFolder(req, body.folder);
+  if ("error" in target) return Response.json({ error: target.error }, { status: target.status });
+  // 逐片核对桶里真实大小（并行查，片多时也不拖到前端超时）
+  const checked = await Promise.all(body.parts.map(async (raw): Promise<PartInfo | string> => {
+    const o = (raw ?? {}) as Record<string, unknown>;
+    const key = String(o.key ?? "");
+    if (!PART_KEY_RE.test(key)) return "分片信息不对";
+    const obj = s3.file(key);
+    if (!(await obj.exists())) return "有分片还没传完，请重试";
+    const real = obj.size > 0 ? obj.size : Number(o.size ?? 0);
+    if (!(real > 0) || real > MAX_FILE_SIZE) return "分片大小不对";
+    return { key, size: real };
+  }));
+  const parts: PartInfo[] = [];
+  let sum = 0;
+  for (const c of checked) {
+    if (typeof c === "string") return Response.json({ error: c }, { status: 400 });
+    parts.push(c);
+    sum += c.size;
+  }
+  if (new Set(parts.map((p) => p.key)).size !== parts.length)
+    return Response.json({ error: "分片信息不对" }, { status: 400 });
+  if (sum !== size) return Response.json({ error: "分片总大小和原文件对不上，请重新上传" }, { status: 400 });
+  const id = newId();
+  await sql`
+    INSERT INTO file_meta (id, name, mime, size, folder, parts)
+    VALUES (${id}, ${name}, ${mimeOf(name, body.type)}, ${size}, ${target.folder}, ${JSON.stringify(parts)})
+  `;
+  return Response.json({ id });
+}
+
+// 上传中途失败/取消：清理已传分片。只删 chunk 前缀、且没被任何文件条目引用的对象
+async function handleChunkCleanup(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { keys?: unknown };
+  if (!Array.isArray(body.keys)) return Response.json({ error: "格式不对" }, { status: 400 });
+  const keys = body.keys.map((k) => String(k)).filter((k) => PART_KEY_RE.test(k)).slice(0, MAX_PARTS);
+  if (!keys.length) return Response.json({ ok: true, removed: 0 });
+  const rows = (await sql`SELECT parts FROM file_meta WHERE parts IS NOT NULL`) as { parts: string }[];
+  const referenced = new Set<string>();
+  for (const r of rows) for (const p of parseParts(r.parts) ?? []) referenced.add(p.key);
+  let removed = 0;
+  for (const k of keys) {
+    if (referenced.has(k)) continue;
+    try { await s3.delete(k); removed++; } catch {}
+  }
+  return Response.json({ ok: true, removed });
+}
+
+// 分片下载直链：浏览器逐片拉取拼接保存（上锁文件夹未解锁同样拒绝）
+async function handleParts(id: string, req: Request): Promise<Response> {
+  if (!ID_RE.test(id)) return Response.json({ error: "文件不存在" }, { status: 404 });
+  if (await fileLockedFor(req, id)) return Response.json({ error: "这个文件在上锁文件夹里，先解锁再下载" }, { status: 403 });
+  const rows = (await sql`SELECT name, mime, size, parts FROM file_meta WHERE id = ${id}`) as {
+    name: string; mime: string; size: number; parts: string | null;
+  }[];
+  if (!rows.length) return Response.json({ error: "文件不存在" }, { status: 404 });
+  const parts = parseParts(rows[0]!.parts);
+  if (!parts) return Response.json({ error: "不是分片文件" }, { status: 400 });
+  return Response.json({
+    name: rows[0]!.name, mime: rows[0]!.mime, size: Number(rows[0]!.size),
+    parts: parts.map((p) => ({ size: p.size, url: s3.presign(p.key, { method: "GET", expiresIn: 3600 }) })),
+  });
 }
 
 // 直传完成后浏览器回来登记：确认文件真的在桶里，再把信息写进数据库
@@ -3175,18 +3419,95 @@ async function handleComplete(req: Request): Promise<Response> {
   return Response.json({ id });
 }
 
+// 分片文件下载：按 Range 把请求区间映射到各片，逐片流式输出，不把整文件读进内存
+function chunkedDownload(
+  f: { name: string; mime: string; size: number },
+  parts: PartInfo[],
+  req: Request,
+): Response {
+  const total = Number(f.size);
+  let start = 0;
+  let end = total - 1;
+  let status = 200;
+  const m = req.headers.get("range")?.match(/^bytes=(\d*)-(\d*)$/);
+  if (m && total > 0) {
+    start = m[1] ? Number(m[1]) : 0;
+    end = m[2] ? Number(m[2]) : total - 1;
+    if (m[1] === "" && m[2]) {
+      start = Math.max(0, total - Number(m[2]));
+      end = total - 1;
+    }
+    end = Math.min(end, total - 1);
+    if (start > end || start >= total)
+      return new Response(null, { status: 416, headers: { "content-range": `bytes */${total}` } });
+    status = 206;
+  }
+  // 算出要读的片和片内区间
+  const segments: { key: string; from: number; to: number }[] = [];
+  let offset = 0;
+  for (const p of parts) {
+    const pStart = offset;
+    const pEnd = offset + p.size - 1;
+    offset += p.size;
+    if (pEnd < start || pStart > end) continue;
+    segments.push({ key: p.key, from: Math.max(start, pStart) - pStart, to: Math.min(end, pEnd) - pStart });
+  }
+  let segIdx = 0;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        while (true) {
+          if (!reader) {
+            if (segIdx >= segments.length) { controller.close(); return; }
+            const seg = segments[segIdx++]!;
+            reader = s3.file(seg.key).slice(seg.from, seg.to + 1).stream().getReader();
+          }
+          const { done, value } = await reader.read();
+          if (done) { reader = null; continue; }
+          controller.enqueue(value);
+          return;
+        }
+      } catch (e) {
+        controller.error(e);
+      }
+    },
+    async cancel() {
+      try { await reader?.cancel(); } catch {}
+    },
+  });
+  const headers: Record<string, string> = {
+    ...SEC_HEADERS,
+    "content-type": f.mime,
+    "content-length": String(end - start + 1),
+    "accept-ranges": "bytes",
+    "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(f.name)}`,
+    "cache-control": "private, no-store",
+  };
+  if (status === 206) headers["content-range"] = `bytes ${start}-${end}/${total}`;
+  return new Response(stream, { status, headers });
+}
+
 // ---------- 查看 / 下载（都必须登录，路由层已拦截） ----------
 async function handleFile(id: string, req: Request, inline: boolean): Promise<Response> {
   if (!ID_RE.test(id)) return new Response("文件不存在", { status: 404 });
   // 上锁文件夹未解锁：直接猜链接查看/下载也拒绝（服务端校验）
   if (await fileLockedFor(req, id)) return new Response("这个文件在上锁文件夹里，先解锁再查看", { status: 403 });
-  const rows = (await sql`SELECT name, mime, size FROM file_meta WHERE id = ${id}`) as {
+  const rows = (await sql`SELECT name, mime, size, parts FROM file_meta WHERE id = ${id}`) as {
     name: string;
     mime: string;
     size: number;
+    parts: string | null;
   }[];
   if (rows.length === 0) return new Response("文件不存在", { status: 404 });
   const f = rows[0]!;
+  const parts = parseParts(f.parts);
+  if (parts) {
+    // 分片大文件不在线播放/预览；下载时服务端按顺序流式拼接各片（浏览器拼接失败时的兜底，
+    // 也是 iOS 上最稳的下法：系统下载管理器接管，不吃浏览器内存）
+    if (inline) return new Response("大文件不支持在线播放，请下载后观看", { status: 409 });
+    return chunkedDownload(f, parts, req);
+  }
   const obj = s3.file(id);
   if (!(await obj.exists())) return new Response("文件不存在", { status: 404 });
   const total = Number(f.size);
@@ -3248,8 +3569,15 @@ async function handleRestore(id: string, req: Request): Promise<Response> {
 async function handlePurge(id: string, req: Request): Promise<Response> {
   if (!ID_RE.test(id)) return Response.json({ error: "文件不存在" }, { status: 404 });
   if (await fileLockedFor(req, id)) return Response.json({ error: "这个文件在上锁文件夹里，先解锁再操作" }, { status: 403 });
+  const rows = (await sql`SELECT parts FROM file_meta WHERE id = ${id}`) as { parts: string | null }[];
   await sql`DELETE FROM file_meta WHERE id = ${id}`;
-  await s3.delete(id);
+  // 分片文件删全部片；普通文件删本体。软删/恢复不动桶，只在这里真删
+  const parts = rows.length ? parseParts(rows[0]!.parts) : null;
+  if (parts) {
+    for (const p of parts) { try { await s3.delete(p.key); } catch {} }
+  } else {
+    await s3.delete(id);
+  }
   return Response.json({ ok: true });
 }
 async function handleFav(id: string, req: Request): Promise<Response> {
@@ -3326,13 +3654,14 @@ async function handleFolderUnlock(req: Request): Promise<Response> {
   const entries = nextUnlockEntries(req, folders, folder.id, folder);
   // 把该文件夹文件一并返回，页面合并进列表不用刷新（上传选位置时不丢已选文件）
   const rows = (await sql`
-    SELECT id, name, mime, size, created_at, fav, deleted_at, folder FROM file_meta
+    SELECT id, name, mime, size, created_at, fav, deleted_at, folder, parts FROM file_meta
     WHERE folder = ${folder.id} ORDER BY created_at DESC
   `) as FileRow[];
   const files = rows.map((f) => ({
     id: f.id, name: f.name, mime: f.mime, size: Number(f.size),
     created: new Date(f.created_at).getTime(), fav: !!f.fav,
     deleted: f.deleted_at ? new Date(f.deleted_at).getTime() : 0, folder: f.folder || "",
+    chunked: !!parseParts(f.parts),
   }));
   return Response.json({ ok: true, files }, { headers: { "set-cookie": unlockCookie(req, entries) } });
 }
@@ -3632,6 +3961,9 @@ Bun.serve({
       if (req.method === "POST" && path === "/upload") return await handleUpload(req);
       if (req.method === "POST" && path === "/upload-url") return await handleUploadUrl(req);
       if (req.method === "POST" && path === "/complete") return await handleComplete(req);
+      if (req.method === "POST" && path === "/complete-chunked") return await handleCompleteChunked(req);
+      if (req.method === "POST" && path === "/chunk-cleanup") return await handleChunkCleanup(req);
+      if (req.method === "GET" && path.startsWith("/parts/")) return await handleParts(path.slice(7), req);
       if ((req.method === "GET" || req.method === "HEAD") && path.startsWith("/view/"))
         return await handleFile(path.slice(6), req, true);
       if ((req.method === "GET" || req.method === "HEAD") && path.startsWith("/download/"))
