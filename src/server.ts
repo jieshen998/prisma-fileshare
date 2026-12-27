@@ -43,6 +43,30 @@ await sql`
   )
 `;
 await sql`CREATE TABLE IF NOT EXISTS site_config (key TEXT PRIMARY KEY, value TEXT)`;
+// 联系人备份：登录后可见的敏感信息，单独一张表，不进文件搜索/主页。
+await sql`
+  CREATE TABLE IF NOT EXISTS contacts (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    phones TEXT NOT NULL DEFAULT '[]',
+    emails TEXT NOT NULL DEFAULT '[]',
+    org TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )
+`;
+// 密码保管器：端到端加密。服务器只存浏览器加密后的密文和盐，
+// 永远接触不到主密码和明文（主密码只在用户浏览器内存里派生密钥）。
+await sql`
+  CREATE TABLE IF NOT EXISTS vault_items (
+    id TEXT PRIMARY KEY,
+    iv TEXT NOT NULL,
+    ciphertext TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )
+`;
 
 function hashPassword(pw: string): string {
   return new Bun.CryptoHasher("sha256").update(pw).digest("hex");
@@ -1037,6 +1061,34 @@ ${THEME_HEAD}
     border: 1px solid var(--border); background: var(--card-soft); color: var(--text-soft);
     width: 36px; height: 36px; border-radius: 50%; cursor: pointer; font-size: 17px; flex-shrink: 0;
   }
+
+  /* 联系人 / 密码保管器 */
+  .tool-bar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .tool-btn { border: 0; border-radius: 999px; padding: 9px 16px; font-size: 13.5px; cursor: pointer;
+    background: var(--card); color: var(--text); box-shadow: 0 3px 12px var(--shadow-card); }
+  .tool-btn.primary { background: var(--grad-tab); color: #fff; font-weight: 600; }
+  .search-in { width: 100%; border: 1px solid var(--border); background: var(--card); color: var(--text);
+    border-radius: 14px; padding: 12px 14px; font-size: 15px; margin-bottom: 12px; box-sizing: border-box; }
+  .info-card { background: var(--card); border-radius: 16px; padding: 14px 16px; margin-bottom: 12px;
+    box-shadow: 0 3px 14px var(--shadow-card); font-size: 13px; line-height: 1.8; color: var(--muted); }
+  .info-card b { color: var(--text); }
+  .item-card { background: var(--card); border-radius: 16px; padding: 14px 16px; margin-bottom: 10px;
+    box-shadow: 0 3px 14px var(--shadow-card); }
+  .item-card .it-name { font-size: 16px; font-weight: 600; color: var(--text-strong); margin-bottom: 3px; }
+  .item-card .it-sub { font-size: 13.5px; color: var(--muted); line-height: 1.7; word-break: break-all; }
+  .item-card .it-sub a { color: var(--accent-text); text-decoration: none; }
+  .item-acts { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  .mini-btn { border: 1px solid var(--border); background: var(--card-soft); color: var(--text-soft);
+    border-radius: 999px; padding: 6px 13px; font-size: 12.5px; cursor: pointer; }
+  .mini-btn.danger { color: #dc2626; }
+  .edit-panel { background: var(--card); border-radius: 16px; padding: 16px; margin-bottom: 12px;
+    box-shadow: 0 3px 14px var(--shadow-card); display: none; }
+  .edit-panel.open { display: block; }
+  .edit-panel input, .edit-panel textarea { width: 100%; border: 1px solid var(--border); background: var(--card-soft);
+    color: var(--text); border-radius: 12px; padding: 11px 13px; font-size: 15px; margin-bottom: 10px; box-sizing: border-box; }
+  .edit-panel .ep-title { font-size: 15px; font-weight: 600; color: var(--text-strong); margin-bottom: 12px; }
+  .warn-card { background: #fff7ed; border: 1px solid #fed7aa; color: #9a3412; border-radius: 16px;
+    padding: 14px 16px; margin-bottom: 12px; font-size: 13px; line-height: 1.8; }
   /* 文件夹卡片 / 文件夹内标题栏 / 选择存储位置面板 */
   .folder-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 13px; margin-bottom: 16px; }
   @media (max-width: 560px) { .folder-grid { grid-template-columns: repeat(2, 1fr); gap: 9px; } }
@@ -1171,6 +1223,8 @@ ${THEME_HEAD}
     <div class="menu-card">
       <div class="menu-row"><span class="mi">💾</span><span class="mt">存储空间<small id="menu-storage">-</small></span></div>
       <button type="button" class="menu-row" data-goto="trash"><span class="mi">🗑️</span><span class="mt">回收站<small id="menu-trash">-</small></span><span class="chev">›</span></button>
+      <button type="button" class="menu-row" data-goto="contacts"><span class="mi">📇</span><span class="mt">联系人<small>电话簿备份，导入 .vcf / 手动添加</small></span><span class="chev">›</span></button>
+      <button type="button" class="menu-row" data-goto="vault"><span class="mi">🔐</span><span class="mt">密码保管器<small>端到端加密，服务器只存密文</small></span><span class="chev">›</span></button>
     </div>
     <div class="menu-card">
       <div class="menu-row"><span class="mi">🎨</span><span class="mt">主题风格<small>点选即切换，自动记住</small></span></div>
@@ -1198,6 +1252,42 @@ ${THEME_HEAD}
       </div>
       <form method="post" action="/logout"><button type="submit" class="menu-row danger"><span class="mi">🚪</span><span class="mt">退出登录</span></button></form>
     </div>
+  </section>
+
+
+  <!-- 联系人 -->
+  <section class="view" id="view-contacts">
+    <div class="page-title"><button type="button" class="back-btn" data-goto="menu">‹</button>📇 联系人</div>
+    <div class="info-card"><b>怎么把 iPhone 通讯录导进来：</b><br>
+      方法一（推荐）：电脑浏览器打开 iCloud.com → 通讯录 → 全选（Ctrl/Cmd+A）→ 左下角齿轮「导出 vCard」，得到 .vcf 文件后在这里点「导入 .vcf」。<br>
+      方法二：iPhone「快捷指令」里建一个获取全部联系人并共享为 vCard 的指令，存到文件后再导入。<br>
+      导入后联系人只存在你的云盘里，登录后才能看；点电话号码可直接拨号，也可随时导出 .vcf 恢复到新手机。</div>
+    <div class="tool-bar">
+      <label class="tool-btn primary" for="in-vcf">📥 导入 .vcf</label>
+      <button type="button" class="tool-btn" id="ct-add">＋ 新增联系人</button>
+      <a class="tool-btn" href="/contacts/export.vcf" style="text-decoration:none">📤 导出全部 .vcf</a>
+    </div>
+    <input id="in-vcf" class="hidden-file" type="file" accept=".vcf,text/vcard,text/x-vcard">
+    <input class="search-in" id="ct-search" type="search" placeholder="搜索姓名 / 电话 / 邮箱">
+    <div class="edit-panel" id="ct-panel">
+      <div class="ep-title" id="ct-panel-title">新增联系人</div>
+      <input id="ct-name" placeholder="姓名">
+      <input id="ct-phones" placeholder="电话（多个用逗号分隔）" inputmode="tel">
+      <input id="ct-emails" placeholder="邮箱（多个用逗号分隔）" inputmode="email">
+      <input id="ct-org" placeholder="公司 / 单位（可选）">
+      <textarea id="ct-note" rows="2" placeholder="备注（可选）"></textarea>
+      <div class="item-acts">
+        <button type="button" class="tool-btn primary" id="ct-save">保存</button>
+        <button type="button" class="tool-btn" id="ct-cancel">取消</button>
+      </div>
+    </div>
+    <div id="ct-list"><div class="info-card">正在加载…</div></div>
+  </section>
+
+  <!-- 密码保管器 -->
+  <section class="view" id="view-vault">
+    <div class="page-title"><button type="button" class="back-btn" data-goto="menu">‹</button>🔐 密码保管器</div>
+    <div id="vault-body"><div class="info-card">正在加载…</div></div>
   </section>
 
   <!-- 回收站 -->
@@ -2146,17 +2236,462 @@ function renderAll() {
   renderTrash();
 }
 
+
+// ---------- 联系人备份 ----------
+var CONTACTS = [];
+var ctLoaded = false;
+var ctEditId = '';
+function ctSplit(v) {
+  return v.split(/[,，;；]/).map(function (x) { return x.trim(); }).filter(Boolean);
+}
+async function loadContacts() {
+  if (ctLoaded) { renderContacts(); return; }
+  try {
+    var r = await fetch('/contacts/list');
+    var j = await r.json();
+    CONTACTS = j.contacts || [];
+    ctLoaded = true;
+    renderContacts();
+  } catch (e) { toast('联系人加载失败，稍后再试'); }
+}
+function renderContacts() {
+  var kw = (document.getElementById('ct-search').value || '').trim().toLowerCase();
+  var list = CONTACTS.filter(function (c) {
+    if (!kw) return true;
+    return (c.name + ' ' + c.phones.join(' ') + ' ' + c.emails.join(' ') + ' ' + c.org).toLowerCase().indexOf(kw) >= 0;
+  });
+  var box = document.getElementById('ct-list');
+  if (!CONTACTS.length) {
+    box.innerHTML = '<div class="info-card">还没有联系人。点上面「导入 .vcf」把通讯录导进来，或手动新增。</div>';
+    return;
+  }
+  if (!list.length) { box.innerHTML = '<div class="info-card">没有匹配的联系人。</div>'; return; }
+  box.innerHTML = '<div class="info-card" style="padding:10px 16px">共 ' + CONTACTS.length + ' 位联系人' +
+    (kw ? '，匹配 ' + list.length + ' 位' : '') + '</div>' + list.map(function (c) {
+    var lines = '';
+    c.phones.forEach(function (ph) {
+      lines += '📞 <a href="tel:' + esc(ph.replace(/[^+0-9]/g, '')) + '">' + esc(ph) + '</a><br>';
+    });
+    c.emails.forEach(function (em) {
+      lines += '✉️ <a href="mailto:' + esc(em) + '">' + esc(em) + '</a><br>';
+    });
+    if (c.org) lines += '🏢 ' + esc(c.org) + '<br>';
+    if (c.note) lines += '📝 ' + esc(c.note) + '<br>';
+    return '<div class="item-card"><div class="it-name">' + esc(c.name || '（无姓名）') + '</div>' +
+      '<div class="it-sub">' + lines + '</div>' +
+      '<div class="item-acts">' +
+      '<button type="button" class="mini-btn" data-ct-edit="' + c.id + '">编辑</button>' +
+      '<button type="button" class="mini-btn danger" data-ct-del="' + c.id + '">删除</button>' +
+      '</div></div>';
+  }).join('');
+}
+document.getElementById('ct-search').addEventListener('input', renderContacts);
+function ctOpenPanel(c) {
+  ctEditId = c ? c.id : '';
+  document.getElementById('ct-panel-title').textContent = c ? '编辑联系人' : '新增联系人';
+  document.getElementById('ct-name').value = c ? c.name : '';
+  document.getElementById('ct-phones').value = c ? c.phones.join(', ') : '';
+  document.getElementById('ct-emails').value = c ? c.emails.join(', ') : '';
+  document.getElementById('ct-org').value = c ? c.org : '';
+  document.getElementById('ct-note').value = c ? c.note : '';
+  document.getElementById('ct-panel').classList.add('open');
+  document.getElementById('ct-panel').scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+document.getElementById('ct-add').addEventListener('click', function () { ctOpenPanel(null); });
+document.getElementById('ct-cancel').addEventListener('click', function () {
+  document.getElementById('ct-panel').classList.remove('open');
+});
+document.getElementById('ct-save').addEventListener('click', async function () {
+  var body = {
+    id: ctEditId || undefined,
+    name: document.getElementById('ct-name').value.trim(),
+    phones: ctSplit(document.getElementById('ct-phones').value),
+    emails: ctSplit(document.getElementById('ct-emails').value),
+    org: document.getElementById('ct-org').value.trim(),
+    note: document.getElementById('ct-note').value.trim()
+  };
+  if (!body.name && !body.phones.length) { toast('至少填姓名或电话'); return; }
+  try {
+    var r = await fetch('/contacts/save', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+    });
+    var j = await r.json();
+    if (!r.ok) throw new Error(j.error || 'save');
+    if (ctEditId) {
+      CONTACTS = CONTACTS.map(function (c) { return c.id === ctEditId ? j.contact : c; });
+    } else { CONTACTS.unshift(j.contact); }
+    document.getElementById('ct-panel').classList.remove('open');
+    renderContacts();
+    toast('已保存');
+  } catch (e) { toast('保存失败，稍后再试'); }
+});
+document.getElementById('ct-list').addEventListener('click', async function (e) {
+  var ed = e.target.closest('[data-ct-edit]');
+  if (ed) {
+    var c = CONTACTS.find(function (x) { return x.id === ed.dataset.ctEdit; });
+    if (c) ctOpenPanel(c);
+    return;
+  }
+  var del = e.target.closest('[data-ct-del]');
+  if (del) {
+    var c2 = CONTACTS.find(function (x) { return x.id === del.dataset.ctDel; });
+    if (!confirm('删除联系人「' + (c2 ? c2.name : '') + '」？')) return;
+    try {
+      var r = await fetch('/contacts/delete', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: del.dataset.ctDel })
+      });
+      if (!r.ok) throw new Error('del');
+      CONTACTS = CONTACTS.filter(function (x) { return x.id !== del.dataset.ctDel; });
+      renderContacts();
+      toast('已删除');
+    } catch (err) { toast('删除失败，稍后再试'); }
+  }
+});
+// vCard 解析：支持多联系人、折行、FN/TEL/EMAIL/ORG/NOTE、转义字符
+function parseVCard(text) {
+  var unfolded = text.replace(/\r\n/g, '\n').replace(/\n[ \t]/g, '');
+  var cards = unfolded.split(/BEGIN:VCARD/i).slice(1);
+  var out = [];
+  cards.forEach(function (card) {
+    var c = { name: '', phones: [], emails: [], org: '', note: '' };
+    var nName = '';
+    card.split('\n').forEach(function (line) {
+      var idx = line.indexOf(':');
+      if (idx < 0) return;
+      var key = line.slice(0, idx).split(';')[0].toUpperCase().trim();
+      var val = line.slice(idx + 1).trim()
+        .replace(/\\n/gi, '\n').replace(/\\,/g, ',').replace(/\\;/g, ';').replace(/\\\\/g, '\\');
+      if (key === 'FN') c.name = val;
+      else if (key === 'N') nName = val.split(';').filter(Boolean).join('');
+      else if (key === 'TEL') { if (val) c.phones.push(val); }
+      else if (key === 'EMAIL') { if (val) c.emails.push(val); }
+      else if (key === 'ORG') c.org = val.split(';').filter(Boolean).join(' ');
+      else if (key === 'NOTE') c.note = val;
+    });
+    if (!c.name) c.name = nName;
+    if (c.name || c.phones.length || c.emails.length) out.push(c);
+  });
+  return out;
+}
+document.getElementById('in-vcf').addEventListener('change', async function (e) {
+  var file = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    var text = await file.text();
+    var parsed = parseVCard(text);
+    if (!parsed.length) { toast('这个文件里没解析到联系人'); return; }
+    if (!confirm('解析到 ' + parsed.length + ' 位联系人，导入到云盘？（与已有联系人重复的会跳过）')) return;
+    var r = await fetch('/contacts/import', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ contacts: parsed })
+    });
+    var j = await r.json();
+    if (!r.ok) throw new Error(j.error || 'import');
+    ctLoaded = false;
+    await loadContacts();
+    toast('导入完成：新增 ' + j.added + ' 位' + (j.skipped ? '，跳过重复 ' + j.skipped + ' 位' : ''));
+  } catch (err) { toast('导入失败，确认文件是 .vcf 格式'); }
+});
+
+// ---------- 密码保管器（端到端加密：WebCrypto PBKDF2 + AES-GCM） ----------
+var vaultMeta = null;      // {exists, salt, iterations, checkIv, checkCt}
+var vaultKey = null;       // 解锁后的 CryptoKey，只在内存
+var vaultItems = [];       // 解密后的记录，只在内存
+var vaultEditId = '';
+var vaultShown = {};       // id -> 是否显示密码
+var VAULT_ITER = 310000;
+function b64(buf) {
+  var bytes = new Uint8Array(buf), bin = '';
+  for (var i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+function unb64(str) {
+  var bin = atob(str), bytes = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+async function vaultDerive(pw, saltB64, iterations) {
+  var km = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt: unb64(saltB64), iterations: iterations, hash: 'SHA-256' },
+    km, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function vaultEncrypt(key, obj) {
+  var iv = crypto.getRandomValues(new Uint8Array(12));
+  var ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, key,
+    new TextEncoder().encode(JSON.stringify(obj)));
+  return { iv: b64(iv), ct: b64(ct) };
+}
+async function vaultDecrypt(key, ivB64, ctB64) {
+  var pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(ivB64) }, key, unb64(ctB64));
+  return JSON.parse(new TextDecoder().decode(pt));
+}
+function vaultLock() {
+  vaultKey = null; vaultItems = []; vaultShown = {}; vaultEditId = '';
+  renderVault();
+}
+async function initVault() {
+  if (vaultKey) { renderVault(); return; }
+  try {
+    var r = await fetch('/vault/meta');
+    vaultMeta = await r.json();
+    renderVault();
+  } catch (e) { toast('保管器加载失败，稍后再试'); }
+}
+function renderVault() {
+  var box = document.getElementById('vault-body');
+  if (!vaultMeta) { box.innerHTML = '<div class="info-card">正在加载…</div>'; return; }
+  if (!vaultMeta.exists) {
+    box.innerHTML =
+      '<div class="info-card"><b>这是端到端加密的密码保管器。</b>你设一个独立的主密码（和云盘登录密码分开），' +
+      '所有记录在你的浏览器里用主密码派生的密钥加密后才上传，服务器上只有密文，云盘管理员和服务器都看不到你的密码。</div>' +
+      '<div class="warn-card">⚠️ <b>主密码忘了无法恢复</b>，里面的记录将永远解不开（这正是加密的意义）。' +
+      '请设一个你记得住、又足够强的密码，并建议设置后导出一份加密备份文件存好。</div>' +
+      '<div class="edit-panel open">' +
+      '<div class="ep-title">设置主密码（至少 8 位）</div>' +
+      '<input id="vt-new1" type="password" placeholder="主密码" autocomplete="new-password">' +
+      '<input id="vt-new2" type="password" placeholder="再输入一次确认" autocomplete="new-password">' +
+      '<div class="item-acts"><button type="button" class="tool-btn primary" id="vt-setup">创建保管器</button>' +
+      '<label class="tool-btn" for="in-vault-import">导入加密备份恢复</label></div></div>' +
+      '<input id="in-vault-import" class="hidden-file" type="file" accept=".json,application/json">';
+    document.getElementById('vt-setup').addEventListener('click', vaultSetup);
+    bindVaultImport();
+    return;
+  }
+  if (!vaultKey) {
+    box.innerHTML =
+      '<div class="info-card">🔐 保管器已锁定。输入主密码解锁，密钥只存在当前页面内存里，刷新或点「锁定」即重新上锁。</div>' +
+      '<div class="edit-panel open">' +
+      '<div class="ep-title">输入主密码</div>' +
+      '<input id="vt-pw" type="password" placeholder="主密码" autocomplete="current-password">' +
+      '<div class="item-acts"><button type="button" class="tool-btn primary" id="vt-unlock">解锁</button></div></div>';
+    document.getElementById('vt-unlock').addEventListener('click', vaultUnlock);
+    document.getElementById('vt-pw').addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') vaultUnlock();
+    });
+    return;
+  }
+  box.innerHTML =
+    '<div class="tool-bar">' +
+    '<button type="button" class="tool-btn primary" id="vt-add">＋ 新增记录</button>' +
+    '<a class="tool-btn" href="/vault/export" style="text-decoration:none">📤 导出加密备份</a>' +
+    '<label class="tool-btn" for="in-vault-import">📥 导入备份</label>' +
+    '<button type="button" class="tool-btn" id="vt-lock">🔒 锁定</button></div>' +
+    '<input id="in-vault-import" class="hidden-file" type="file" accept=".json,application/json">' +
+    '<input class="search-in" id="vt-search" type="search" placeholder="搜索标题 / 账号">' +
+    '<div class="edit-panel" id="vt-panel">' +
+    '<div class="ep-title" id="vt-panel-title">新增记录</div>' +
+    '<input id="vt-title" placeholder="标题（如：工商银行、微信、邮箱）">' +
+    '<input id="vt-user" placeholder="账号 / 用户名" autocomplete="off">' +
+    '<input id="vt-pass" placeholder="密码" autocomplete="off">' +
+    '<div class="item-acts" style="margin:0 0 10px"><button type="button" class="mini-btn" id="vt-gen">🎲 生成强密码</button></div>' +
+    '<input id="vt-url" placeholder="网址（可选）" inputmode="url">' +
+    '<textarea id="vt-note" rows="2" placeholder="备注（可选）"></textarea>' +
+    '<div class="item-acts"><button type="button" class="tool-btn primary" id="vt-save">加密保存</button>' +
+    '<button type="button" class="tool-btn" id="vt-cancel">取消</button></div></div>' +
+    '<div id="vt-list"></div>';
+  document.getElementById('vt-lock').addEventListener('click', vaultLock);
+  document.getElementById('vt-add').addEventListener('click', function () { vtOpenPanel(null); });
+  document.getElementById('vt-cancel').addEventListener('click', function () {
+    document.getElementById('vt-panel').classList.remove('open');
+  });
+  document.getElementById('vt-save').addEventListener('click', vaultSave);
+  document.getElementById('vt-gen').addEventListener('click', function () {
+    var chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789!@#$%';
+    var buf = crypto.getRandomValues(new Uint8Array(18));
+    var pw = '';
+    for (var i = 0; i < buf.length; i++) pw += chars[buf[i] % chars.length];
+    document.getElementById('vt-pass').value = pw;
+    toast('已生成，记得保存记录');
+  });
+  document.getElementById('vt-search').addEventListener('input', renderVaultList);
+  bindVaultImport();
+  renderVaultList();
+}
+function renderVaultList() {
+  var kw = (document.getElementById('vt-search').value || '').trim().toLowerCase();
+  var list = vaultItems.filter(function (it) {
+    return !kw || (it.title + ' ' + it.username).toLowerCase().indexOf(kw) >= 0;
+  });
+  var box = document.getElementById('vt-list');
+  if (!vaultItems.length) {
+    box.innerHTML = '<div class="info-card">还没有记录，点「新增记录」把重要账号密码存进来。</div>';
+    return;
+  }
+  if (!list.length) { box.innerHTML = '<div class="info-card">没有匹配的记录。</div>'; return; }
+  box.innerHTML = list.map(function (it) {
+    var shown = !!vaultShown[it.id];
+    var lines = '';
+    if (it.username) lines += '👤 ' + esc(it.username) + '<br>';
+    lines += '🔑 ' + (shown ? esc(it.password) : '••••••••') + '<br>';
+    if (it.url) lines += '🌐 ' + esc(it.url) + '<br>';
+    if (it.note) lines += '📝 ' + esc(it.note) + '<br>';
+    return '<div class="item-card"><div class="it-name">' + esc(it.title || '（无标题）') + '</div>' +
+      '<div class="it-sub">' + lines + '</div>' +
+      '<div class="item-acts">' +
+      '<button type="button" class="mini-btn" data-vt-copy="' + it.id + '">复制密码</button>' +
+      '<button type="button" class="mini-btn" data-vt-show="' + it.id + '">' + (shown ? '隐藏' : '显示') + '</button>' +
+      '<button type="button" class="mini-btn" data-vt-edit="' + it.id + '">编辑</button>' +
+      '<button type="button" class="mini-btn danger" data-vt-del="' + it.id + '">删除</button>' +
+      '</div></div>';
+  }).join('');
+  box.querySelectorAll('[data-vt-copy]').forEach(function (btn) {
+    btn.addEventListener('click', async function () {
+      var it = vaultItems.find(function (x) { return x.id === btn.dataset.vtCopy; });
+      if (!it) return;
+      try { await navigator.clipboard.writeText(it.password); toast('密码已复制'); }
+      catch (e) { toast('复制失败，点显示后手动复制'); }
+    });
+  });
+  box.querySelectorAll('[data-vt-show]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      vaultShown[btn.dataset.vtShow] = !vaultShown[btn.dataset.vtShow];
+      renderVaultList();
+    });
+  });
+  box.querySelectorAll('[data-vt-edit]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var it = vaultItems.find(function (x) { return x.id === btn.dataset.vtEdit; });
+      if (it) vtOpenPanel(it);
+    });
+  });
+  box.querySelectorAll('[data-vt-del]').forEach(function (btn) {
+    btn.addEventListener('click', async function () {
+      var it = vaultItems.find(function (x) { return x.id === btn.dataset.vtDel; });
+      if (!confirm('删除记录「' + (it ? it.title : '') + '」？')) return;
+      try {
+        var r = await fetch('/vault/delete', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id: btn.dataset.vtDel })
+        });
+        if (!r.ok) throw new Error('del');
+        vaultItems = vaultItems.filter(function (x) { return x.id !== btn.dataset.vtDel; });
+        renderVaultList();
+        toast('已删除');
+      } catch (e) { toast('删除失败，稍后再试'); }
+    });
+  });
+}
+function vtOpenPanel(it) {
+  vaultEditId = it ? it.id : '';
+  document.getElementById('vt-panel-title').textContent = it ? '编辑记录' : '新增记录';
+  document.getElementById('vt-title').value = it ? it.title : '';
+  document.getElementById('vt-user').value = it ? it.username : '';
+  document.getElementById('vt-pass').value = it ? it.password : '';
+  document.getElementById('vt-url').value = it ? it.url : '';
+  document.getElementById('vt-note').value = it ? it.note : '';
+  document.getElementById('vt-panel').classList.add('open');
+  document.getElementById('vt-panel').scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+async function vaultSetup() {
+  var p1 = document.getElementById('vt-new1').value;
+  var p2 = document.getElementById('vt-new2').value;
+  if (p1.length < 8) { toast('主密码至少 8 位'); return; }
+  if (p1 !== p2) { toast('两次输入不一致'); return; }
+  try {
+    var salt = b64(crypto.getRandomValues(new Uint8Array(16)));
+    var key = await vaultDerive(p1, salt, VAULT_ITER);
+    var check = await vaultEncrypt(key, { check: 'vault-check-v1' });
+    var r = await fetch('/vault/setup', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ salt: salt, iterations: VAULT_ITER, checkIv: check.iv, checkCt: check.ct })
+    });
+    var j = await r.json();
+    if (!r.ok) throw new Error(j.error || 'setup');
+    vaultMeta = { exists: true, salt: salt, iterations: VAULT_ITER, checkIv: check.iv, checkCt: check.ct };
+    vaultKey = key; vaultItems = [];
+    renderVault();
+    toast('保管器已创建，记住你的主密码');
+  } catch (e) { toast('创建失败，稍后再试'); }
+}
+async function vaultUnlock() {
+  var pw = document.getElementById('vt-pw').value;
+  if (!pw) { toast('请输入主密码'); return; }
+  try {
+    var key = await vaultDerive(pw, vaultMeta.salt, vaultMeta.iterations);
+    var check = await vaultDecrypt(key, vaultMeta.checkIv, vaultMeta.checkCt);
+    if (!check || check.check !== 'vault-check-v1') throw new Error('bad');
+    var r = await fetch('/vault/list');
+    var j = await r.json();
+    var items = [];
+    for (var i = 0; i < (j.items || []).length; i++) {
+      var row = j.items[i];
+      var data = await vaultDecrypt(key, row.iv, row.ciphertext);
+      items.push({ id: row.id, title: data.title || '', username: data.username || '',
+        password: data.password || '', url: data.url || '', note: data.note || '' });
+    }
+    vaultKey = key; vaultItems = items;
+    renderVault();
+    toast('已解锁，共 ' + items.length + ' 条记录');
+  } catch (e) { toast('主密码不对，再试一次'); }
+}
+async function vaultSave() {
+  var data = {
+    title: document.getElementById('vt-title').value.trim(),
+    username: document.getElementById('vt-user').value.trim(),
+    password: document.getElementById('vt-pass').value,
+    url: document.getElementById('vt-url').value.trim(),
+    note: document.getElementById('vt-note').value.trim()
+  };
+  if (!data.title) { toast('标题不能为空'); return; }
+  try {
+    var enc = await vaultEncrypt(vaultKey, data);
+    var r = await fetch('/vault/save', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: vaultEditId || undefined, iv: enc.iv, ciphertext: enc.ct })
+    });
+    var j = await r.json();
+    if (!r.ok) throw new Error(j.error || 'save');
+    var item = Object.assign({ id: j.id }, data);
+    if (vaultEditId) {
+      vaultItems = vaultItems.map(function (x) { return x.id === vaultEditId ? item : x; });
+    } else { vaultItems.unshift(item); }
+    document.getElementById('vt-panel').classList.remove('open');
+    renderVaultList();
+    toast('已加密保存');
+  } catch (e) { toast('保存失败，稍后再试'); }
+}
+function bindVaultImport() {
+  var input = document.getElementById('in-vault-import');
+  if (!input) return;
+  input.addEventListener('change', async function (e) {
+    var file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      var data = JSON.parse(await file.text());
+      if (!data || !data.meta || !Array.isArray(data.items)) { toast('这不是保管器备份文件'); return; }
+      if (!confirm('导入备份会覆盖当前保管器的全部记录（共 ' + data.items.length + ' 条），主密码也将变成备份文件的主密码。确定继续？')) return;
+      var r = await fetch('/vault/import', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(data)
+      });
+      var j = await r.json();
+      if (!r.ok) throw new Error(j.error || 'import');
+      vaultKey = null; vaultItems = []; vaultMeta = null;
+      await initVault();
+      toast('备份已导入，用备份的主密码解锁');
+    } catch (err) { toast('导入失败，确认文件完整'); }
+  });
+}
+
 // ---------- 底部导航 / 页面切换 ----------
 function showView(v) {
   currentView = v;
-  ['home', 'drive', 'media', 'menu', 'trash'].forEach(function (x) {
+  ['home', 'drive', 'media', 'menu', 'trash', 'contacts', 'vault'].forEach(function (x) {
     document.getElementById('view-' + x).classList.toggle('on', x === v);
   });
-  var navKey = (v === 'trash') ? 'menu' : v;
+  var navKey = (v === 'trash' || v === 'contacts' || v === 'vault') ? 'menu' : v;
   document.querySelectorAll('.nav-item').forEach(function (n) {
     n.classList.toggle('on', n.dataset.nav === navKey);
   });
   window.scrollTo(0, 0);
+  if (v === 'contacts') loadContacts();
+  if (v === 'vault') initVault();
 }
 document.querySelectorAll('.nav-item').forEach(function (n) {
   n.addEventListener('click', function () { showView(n.dataset.nav); });
@@ -2493,6 +3028,228 @@ async function handleMove(req: Request): Promise<Response> {
   return Response.json({ ok: true });
 }
 
+
+// ---------- 联系人备份 ----------
+type ContactRow = {
+  id: string; name: string; phones: string; emails: string; org: string; note: string;
+};
+function contactOut(r: ContactRow) {
+  let phones: string[] = [], emails: string[] = [];
+  try { phones = JSON.parse(r.phones); } catch {}
+  try { emails = JSON.parse(r.emails); } catch {}
+  return { id: r.id, name: r.name, phones, emails, org: r.org, note: r.note };
+}
+function cleanStrList(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  return v.map((x) => String(x).trim().slice(0, 200)).filter(Boolean).slice(0, 20);
+}
+async function handleContactsList(): Promise<Response> {
+  const rows = (await sql`
+    SELECT id, name, phones, emails, org, note FROM contacts ORDER BY name ASC, created_at ASC
+  `) as ContactRow[];
+  return Response.json({ contacts: rows.map(contactOut) });
+}
+async function handleContactSave(req: Request): Promise<Response> {
+  const b = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+  const name = String(b.name ?? "").trim().slice(0, 200);
+  const phones = cleanStrList(b.phones);
+  const emails = cleanStrList(b.emails);
+  const org = String(b.org ?? "").trim().slice(0, 200);
+  const note = String(b.note ?? "").trim().slice(0, 2000);
+  if (!name && !phones.length) return Response.json({ error: "至少填姓名或电话" }, { status: 400 });
+  const idRaw = typeof b.id === "string" ? b.id.trim() : "";
+  if (idRaw) {
+    if (!ID_RE.test(idRaw)) return Response.json({ error: "联系人不存在" }, { status: 404 });
+    const rows = (await sql`
+      UPDATE contacts SET name = ${name}, phones = ${JSON.stringify(phones)},
+        emails = ${JSON.stringify(emails)}, org = ${org}, note = ${note}, updated_at = now()
+      WHERE id = ${idRaw} RETURNING id, name, phones, emails, org, note
+    `) as ContactRow[];
+    if (!rows.length) return Response.json({ error: "联系人不存在" }, { status: 404 });
+    return Response.json({ ok: true, contact: contactOut(rows[0]!) });
+  }
+  const id = newId();
+  const rows = (await sql`
+    INSERT INTO contacts (id, name, phones, emails, org, note)
+    VALUES (${id}, ${name}, ${JSON.stringify(phones)}, ${JSON.stringify(emails)}, ${org}, ${note})
+    RETURNING id, name, phones, emails, org, note
+  `) as ContactRow[];
+  return Response.json({ ok: true, contact: contactOut(rows[0]!) });
+}
+async function handleContactDelete(req: Request): Promise<Response> {
+  const b = (await req.json().catch(() => ({}))) as { id?: string };
+  const id = (b.id ?? "").trim();
+  if (!ID_RE.test(id)) return Response.json({ error: "联系人不存在" }, { status: 404 });
+  await sql`DELETE FROM contacts WHERE id = ${id}`;
+  return Response.json({ ok: true });
+}
+async function handleContactsImport(req: Request): Promise<Response> {
+  const b = (await req.json().catch(() => ({}))) as { contacts?: unknown };
+  if (!Array.isArray(b.contacts)) return Response.json({ error: "格式不对" }, { status: 400 });
+  const incoming = b.contacts.slice(0, 5000);
+  const existing = (await sql`SELECT name, phones FROM contacts`) as { name: string; phones: string }[];
+  const seen = new Set<string>();
+  for (const r of existing) {
+    let ph: string[] = [];
+    try { ph = JSON.parse(r.phones); } catch {}
+    seen.add(r.name + "|" + (ph[0] ?? ""));
+  }
+  let added = 0, skipped = 0;
+  for (const raw of incoming) {
+    const c = (raw ?? {}) as Record<string, unknown>;
+    const name = String(c.name ?? "").trim().slice(0, 200);
+    const phones = cleanStrList(c.phones);
+    const emails = cleanStrList(c.emails);
+    const org = String(c.org ?? "").trim().slice(0, 200);
+    const note = String(c.note ?? "").trim().slice(0, 2000);
+    if (!name && !phones.length && !emails.length) { skipped++; continue; }
+    const key = name + "|" + (phones[0] ?? "");
+    if (seen.has(key)) { skipped++; continue; }
+    seen.add(key);
+    await sql`
+      INSERT INTO contacts (id, name, phones, emails, org, note)
+      VALUES (${newId()}, ${name}, ${JSON.stringify(phones)}, ${JSON.stringify(emails)}, ${org}, ${note})
+    `;
+    added++;
+  }
+  return Response.json({ ok: true, added, skipped });
+}
+function vcfEscape(v: string): string {
+  return v.replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/,/g, "\\,").replace(/;/g, "\\;");
+}
+async function handleContactsExport(): Promise<Response> {
+  const rows = (await sql`
+    SELECT id, name, phones, emails, org, note FROM contacts ORDER BY name ASC
+  `) as ContactRow[];
+  const cards = rows.map((r) => {
+    const c = contactOut(r);
+    const lines = ["BEGIN:VCARD", "VERSION:3.0", "FN:" + vcfEscape(c.name || "（无姓名）")];
+    for (const ph of c.phones) lines.push("TEL;TYPE=CELL:" + ph);
+    for (const em of c.emails) lines.push("EMAIL:" + em);
+    if (c.org) lines.push("ORG:" + vcfEscape(c.org));
+    if (c.note) lines.push("NOTE:" + vcfEscape(c.note));
+    lines.push("END:VCARD");
+    return lines.join("\r\n");
+  });
+  return new Response(cards.join("\r\n") + "\r\n", {
+    headers: {
+      ...SEC_HEADERS,
+      "content-type": "text/vcard; charset=utf-8",
+      "content-disposition": "attachment; filename=\"contacts.vcf\"",
+      "cache-control": "no-store",
+    },
+  });
+}
+
+// ---------- 密码保管器（服务器只存密文与盐，看不到明文和主密码） ----------
+type VaultMeta = { salt: string; iterations: number; checkIv: string; checkCt: string };
+async function loadVaultMeta(): Promise<VaultMeta | null> {
+  const rows = (await sql`SELECT value FROM site_config WHERE key = 'vault_meta'`) as { value: string }[];
+  if (!rows.length) return null;
+  try { return JSON.parse(rows[0]!.value) as VaultMeta; } catch { return null; }
+}
+function validVaultMeta(m: unknown): VaultMeta | null {
+  const o = (m ?? {}) as Record<string, unknown>;
+  const salt = String(o.salt ?? ""), checkIv = String(o.checkIv ?? ""), checkCt = String(o.checkCt ?? "");
+  const iterations = Number(o.iterations);
+  if (!/^[A-Za-z0-9+/=]{8,128}$/.test(salt)) return null;
+  if (!/^[A-Za-z0-9+/=]{8,128}$/.test(checkIv)) return null;
+  if (!/^[A-Za-z0-9+/=]{8,512}$/.test(checkCt)) return null;
+  if (!Number.isInteger(iterations) || iterations < 100000 || iterations > 2000000) return null;
+  return { salt, iterations, checkIv, checkCt };
+}
+async function handleVaultMeta(): Promise<Response> {
+  const meta = await loadVaultMeta();
+  if (!meta) return Response.json({ exists: false });
+  return Response.json({ exists: true, ...meta });
+}
+async function handleVaultSetup(req: Request): Promise<Response> {
+  if (await loadVaultMeta())
+    return Response.json({ error: "保管器已存在，如需恢复请用导入备份" }, { status: 409 });
+  const meta = validVaultMeta(await req.json().catch(() => ({})));
+  if (!meta) return Response.json({ error: "参数不对" }, { status: 400 });
+  await sql`
+    INSERT INTO site_config (key, value) VALUES ('vault_meta', ${JSON.stringify(meta)})
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+  `;
+  return Response.json({ ok: true });
+}
+async function handleVaultList(): Promise<Response> {
+  const rows = (await sql`
+    SELECT id, iv, ciphertext FROM vault_items ORDER BY updated_at DESC
+  `) as { id: string; iv: string; ciphertext: string }[];
+  return Response.json({ items: rows });
+}
+async function handleVaultSave(req: Request): Promise<Response> {
+  if (!(await loadVaultMeta())) return Response.json({ error: "保管器还没创建" }, { status: 400 });
+  const b = (await req.json().catch(() => ({}))) as { id?: string; iv?: string; ciphertext?: string };
+  const iv = String(b.iv ?? ""), ciphertext = String(b.ciphertext ?? "");
+  if (!/^[A-Za-z0-9+/=]{8,128}$/.test(iv) || !/^[A-Za-z0-9+/=]{8,65536}$/.test(ciphertext))
+    return Response.json({ error: "密文格式不对" }, { status: 400 });
+  const idRaw = typeof b.id === "string" ? b.id.trim() : "";
+  if (idRaw) {
+    if (!ID_RE.test(idRaw)) return Response.json({ error: "记录不存在" }, { status: 404 });
+    const rows = (await sql`
+      UPDATE vault_items SET iv = ${iv}, ciphertext = ${ciphertext}, updated_at = now()
+      WHERE id = ${idRaw} RETURNING id
+    `) as { id: string }[];
+    if (!rows.length) return Response.json({ error: "记录不存在" }, { status: 404 });
+    return Response.json({ ok: true, id: idRaw });
+  }
+  const id = newId();
+  await sql`INSERT INTO vault_items (id, iv, ciphertext) VALUES (${id}, ${iv}, ${ciphertext})`;
+  return Response.json({ ok: true, id });
+}
+async function handleVaultDelete(req: Request): Promise<Response> {
+  const b = (await req.json().catch(() => ({}))) as { id?: string };
+  const id = (b.id ?? "").trim();
+  if (!ID_RE.test(id)) return Response.json({ error: "记录不存在" }, { status: 404 });
+  await sql`DELETE FROM vault_items WHERE id = ${id}`;
+  return Response.json({ ok: true });
+}
+async function handleVaultExport(): Promise<Response> {
+  const meta = await loadVaultMeta();
+  if (!meta) return Response.json({ error: "保管器还没创建" }, { status: 400 });
+  const items = (await sql`
+    SELECT id, iv, ciphertext FROM vault_items ORDER BY created_at ASC
+  `) as { id: string; iv: string; ciphertext: string }[];
+  const body = JSON.stringify(
+    { app: "prisma-drive-vault", version: 1, exportedAt: new Date().toISOString(), meta, items },
+    null, 2,
+  );
+  return new Response(body, {
+    headers: {
+      ...SEC_HEADERS,
+      "content-type": "application/json; charset=utf-8",
+      "content-disposition": "attachment; filename=\"vault-backup.json\"",
+      "cache-control": "no-store",
+    },
+  });
+}
+async function handleVaultImport(req: Request): Promise<Response> {
+  const b = (await req.json().catch(() => ({}))) as { meta?: unknown; items?: unknown };
+  const meta = validVaultMeta(b.meta);
+  if (!meta || !Array.isArray(b.items) || b.items.length > 5000)
+    return Response.json({ error: "备份文件格式不对" }, { status: 400 });
+  const items: { id: string; iv: string; ciphertext: string }[] = [];
+  for (const raw of b.items) {
+    const o = (raw ?? {}) as Record<string, unknown>;
+    const iv = String(o.iv ?? ""), ciphertext = String(o.ciphertext ?? "");
+    if (!/^[A-Za-z0-9+/=]{8,128}$/.test(iv) || !/^[A-Za-z0-9+/=]{8,65536}$/.test(ciphertext))
+      return Response.json({ error: "备份文件里有损坏的记录" }, { status: 400 });
+    items.push({ id: newId(), iv, ciphertext });
+  }
+  await sql`DELETE FROM vault_items`;
+  await sql`
+    INSERT INTO site_config (key, value) VALUES ('vault_meta', ${JSON.stringify(meta)})
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+  `;
+  for (const it of items) {
+    await sql`INSERT INTO vault_items (id, iv, ciphertext) VALUES (${it.id}, ${it.iv}, ${it.ciphertext})`;
+  }
+  return Response.json({ ok: true, count: items.length });
+}
+
 // ---------- 路由：除登录/首次设密码外，全部要求登录 ----------
 Bun.serve({
   port: service.port(),
@@ -2556,6 +3313,18 @@ Bun.serve({
       if (req.method === "POST" && path === "/folder/password") return await handleFolderPassword(req);
       if (req.method === "POST" && path === "/folder/unlock") return await handleFolderUnlock(req);
       if (req.method === "POST" && path === "/move") return await handleMove(req);
+      if (req.method === "GET" && path === "/contacts/list") return await handleContactsList();
+      if (req.method === "POST" && path === "/contacts/save") return await handleContactSave(req);
+      if (req.method === "POST" && path === "/contacts/delete") return await handleContactDelete(req);
+      if (req.method === "POST" && path === "/contacts/import") return await handleContactsImport(req);
+      if (req.method === "GET" && path === "/contacts/export.vcf") return await handleContactsExport();
+      if (req.method === "GET" && path === "/vault/meta") return await handleVaultMeta();
+      if (req.method === "POST" && path === "/vault/setup") return await handleVaultSetup(req);
+      if (req.method === "GET" && path === "/vault/list") return await handleVaultList();
+      if (req.method === "POST" && path === "/vault/save") return await handleVaultSave(req);
+      if (req.method === "POST" && path === "/vault/delete") return await handleVaultDelete(req);
+      if (req.method === "GET" && path === "/vault/export") return await handleVaultExport();
+      if (req.method === "POST" && path === "/vault/import") return await handleVaultImport(req);
       // 旧版分享链接（/f/、/unlock/、/set-file-password/、/set-password）已全部移除，统一 404
       return new Response("Not Found", { status: 404 });
     } catch (e) {
