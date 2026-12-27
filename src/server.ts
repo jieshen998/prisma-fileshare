@@ -969,7 +969,7 @@ function renderStats() {
   document.getElementById('st-count').textContent = act.length;
   document.getElementById('st-media').textContent = imgs + ' / ' + vids;
   document.getElementById('greet-usage').textContent =
-    '已使用 ' + fmtSize(total) + ' · 共 ' + act.length + ' 个文件（图片 ' + imgs + ' · 视频 ' + vids + '）';
+    '已使用 ' + fmtSize(total) + ' · 共 ' + act.length + ' 个文件（图片 ' + imgs + ' · 视频 ' + vids + '）· 存储上限官方未公布，进度条按每月 10GB 下载流量参照';
   // 进度条以每月约 10GB 下载流量为参照刻度（不是存储总容量）
   document.getElementById('greet-bar').style.width =
     Math.min(100, Math.max(3, total / 10737418240 * 100)) + '%';
