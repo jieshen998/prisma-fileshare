@@ -565,9 +565,10 @@ ${ICON_HEAD}
 ${THEME_HEAD}
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  input, button, textarea, select { font-family: inherit; }
   body {
     min-height: 100vh; min-height: 100dvh;
-    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-family: "Microsoft YaHei", "微软雅黑", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", sans-serif;
     color: var(--text);
     display: flex; flex-direction: column; align-items: center; justify-content: center;
     padding: 22px 18px;
@@ -739,8 +740,9 @@ ${ICON_HEAD}
 ${THEME_HEAD}
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  input, button, textarea, select { font-family: inherit; }
   body {
-    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-family: "Microsoft YaHei", "微软雅黑", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", sans-serif;
     color: var(--text); min-height: 100vh;
     background: var(--home-bg);
   }
