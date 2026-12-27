@@ -857,7 +857,8 @@ ${THEME_HEAD}
   .sec-title { font-size: 16px; font-weight: 700; color: var(--text-strong); margin: 22px 2px 12px; display: flex; align-items: baseline; gap: 8px; }
   .sec-title .more { margin-left: auto; font-size: 12.5px; color: var(--accent-text); cursor: pointer; font-weight: 500; }
   .quick { display: flex; gap: 8px; justify-content: space-between; padding: 4px 2px 2px; }
-  .quick button {
+  .hidden-file { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; opacity: 0.01; z-index: -1; }
+  .quick button, .quick label {
     flex: 1; border: 0; background: transparent; cursor: pointer;
     display: flex; flex-direction: column; align-items: center; gap: 8px;
     font-size: 12.5px; color: var(--text-soft);
@@ -869,7 +870,7 @@ ${THEME_HEAD}
     display: flex; align-items: center; justify-content: center; font-size: 25px;
     transition: transform .15s, box-shadow .15s;
   }
-  .quick button:hover .qi { transform: translateY(-2px); box-shadow: 0 10px 22px var(--shadow-card-hover); }
+  .quick button:hover .qi, .quick label:hover .qi { transform: translateY(-2px); box-shadow: 0 10px 22px var(--shadow-card-hover); }
   .recent-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 9px; }
   @media (min-width: 700px) { .recent-grid { grid-template-columns: repeat(6, 1fr); } }
   .star {
@@ -948,9 +949,9 @@ ${THEME_HEAD}
       <div class="usage-bar"><div class="usage-fill" id="greet-bar"></div></div>
     </div>
     <div class="quick">
-      <button type="button" data-upload="photo"><span class="qi">🖼️</span>上传照片</button>
-      <button type="button" data-upload="camera"><span class="qi">📷</span>拍照上传</button>
-      <button type="button" data-upload="file"><span class="qi">📁</span>上传文件</button>
+      <label for="in-photo"><span class="qi">🖼️</span>上传照片</label>
+      <label for="in-camera"><span class="qi">📷</span>拍照上传</label>
+      <label for="in-file"><span class="qi">📁</span>上传文件</label>
       <button type="button" data-goto="media"><span class="qi">🎞️</span>查看媒体</button>
     </div>
     <div class="sec-title">⭐ 收藏<span class="more" data-goto-fav>查看全部 ›</span></div>
@@ -1042,13 +1043,13 @@ ${THEME_HEAD}
 <div id="sheet-mask"></div>
 <div id="sheet">
   <div class="grab"></div>
-  <button type="button" class="sheet-item" data-upload="photo"><span class="si">🖼️</span><span>从照片中选择<small>图片和视频，可多选</small></span></button>
-  <button type="button" class="sheet-item" data-upload="camera"><span class="si">📷</span><span>拍照<small>拍完直接上传备份</small></span></button>
-  <button type="button" class="sheet-item" data-upload="file"><span class="si">📁</span><span>从文件中导入<small>任意文件，可多选</small></span></button>
+  <label class="sheet-item" for="in-photo" data-close-sheet="1"><span class="si">🖼️</span><span>从照片中选择<small>图片和视频，可多选</small></span></label>
+  <label class="sheet-item" for="in-camera" data-close-sheet="1"><span class="si">📷</span><span>拍照<small>拍完直接上传备份</small></span></label>
+  <label class="sheet-item" for="in-file" data-close-sheet="1"><span class="si">📁</span><span>从文件中导入<small>任意文件，可多选</small></span></label>
 </div>
-<input id="in-photo" type="file" accept="image/*,video/*" multiple style="display:none">
-<input id="in-camera" type="file" accept="image/*" capture="environment" style="display:none">
-<input id="in-file" type="file" multiple style="display:none">
+<input id="in-photo" class="hidden-file" type="file" accept="image/*,video/*" multiple>
+<input id="in-camera" class="hidden-file" type="file" accept="image/*" capture="environment">
+<input id="in-file" class="hidden-file" type="file" multiple>
 <div id="toast"></div>
 <div id="viewer">
   <div class="v-bar">
@@ -1448,20 +1449,36 @@ drop.addEventListener('drop', function (e) {
 });
 ['in-photo', 'in-camera', 'in-file'].forEach(function (id) {
   var el = document.getElementById(id);
-  el.addEventListener('change', function () { enqueue(el.files); el.value = ''; });
+  var lastSig = '', lastAt = 0;
+  function picked() {
+    var files = Array.prototype.slice.call(el.files || []);
+    el.value = '';
+    if (!files.length) { toast('没有选到文件，请再试一次'); return; }
+    var sig = files.map(function (f) { return f.name + ':' + f.size; }).join('|');
+    var now = Date.now();
+    if (sig === lastSig && now - lastAt < 1500) return; // iOS 可能同时触发 input+change，防重复
+    lastSig = sig; lastAt = now;
+    enqueue(files);
+  }
+  el.addEventListener('change', picked);
+  el.addEventListener('input', picked);
 });
 
 function enqueue(fileList) {
+  var files = Array.prototype.slice.call(fileList || []);
+  if (!files.length) { toast('没有选到文件，请再试一次'); return; }
+  toast('已选择 ' + files.length + ' 个文件，开始上传');
   var box = document.getElementById('uploads');
-  Array.prototype.forEach.call(fileList, function (file) {
+  box.style.display = 'block';
+  files.forEach(function (file) {
     var row = document.createElement('div');
     row.className = 'up-row';
-    row.innerHTML = '<div class="up-top"><span class="up-name"></span><span class="up-pct">等待中</span></div><div class="up-bar"><div class="up-fill"></div></div>';
+    row.innerHTML = '<div class="up-top"><span class="up-name"></span><span class="up-pct">准备上传…</span></div><div class="up-bar"><div class="up-fill"></div></div>';
     row.querySelector('.up-name').textContent = file.name + '（' + fmtSize(file.size) + '）';
     box.appendChild(row);
     queue.push({ file: file, row: row });
   });
-  if (queue.length) box.style.display = 'block';
+  box.scrollIntoView({ behavior: 'smooth', block: 'center' });
   pump();
 }
 async function pump() {
@@ -1486,16 +1503,23 @@ function setPct(row, pct, text) {
   row.querySelector('.up-fill').style.width = pct + '%';
   row.querySelector('.up-pct').textContent = text;
 }
+function fetchTimeout(url, opts) {
+  var ctrl = ('AbortController' in window) ? new AbortController() : null;
+  if (ctrl) opts.signal = ctrl.signal;
+  var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 20000) : null;
+  return fetch(url, opts).then(function (r) { if (timer) clearTimeout(timer); return r; },
+    function (e) { if (timer) clearTimeout(timer); throw e; });
+}
 async function uploadOne(file, row) {
   if (file.size > 1073741824) {
     row.classList.add('err');
     setPct(row, 100, '超过 1GB 上限');
     return false;
   }
-  setPct(row, 0, '0%');
+  setPct(row, 2, '连接中…');
   try {
     // 直传桶：先向服务器要临时通行证，再把文件直接传进桶，绕开平台 60 秒限制
-    var r = await fetch('/upload-url', {
+    var r = await fetchTimeout('/upload-url', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name: file.name, type: file.type, size: file.size })
@@ -1503,7 +1527,8 @@ async function uploadOne(file, row) {
     if (!r.ok) throw new Error('url');
     var j = await r.json();
     await putDirect(j.url, file, row);
-    var c = await fetch('/complete', {
+    setPct(row, 99, '登记中…');
+    var c = await fetchTimeout('/complete', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ id: j.id, name: file.name, type: file.type, size: file.size })
@@ -1512,6 +1537,8 @@ async function uploadOne(file, row) {
     setPct(row, 100, '✓ 完成');
     return true;
   } catch (e) {
+    setPct(row, 0, '直传失败，改走服务器…');
+    toast('直传没成功，正在改走服务器上传');
     return uploadViaServer(file, row);
   }
 }
@@ -1519,14 +1546,18 @@ function putDirect(url, file, row) {
   return new Promise(function (resolve, reject) {
     var xhr = new XMLHttpRequest();
     xhr.open('PUT', url);
+    var stall = setTimeout(function () { xhr.abort(); reject(new Error('stall')); }, 45000);
     xhr.upload.onprogress = function (e) {
+      clearTimeout(stall);
+      stall = setTimeout(function () { xhr.abort(); reject(new Error('stall')); }, 45000);
       if (e.lengthComputable) {
         var p = Math.round(e.loaded / e.total * 100);
         setPct(row, p, p + '%');
-      }
+      } else setPct(row, 50, '上传中…');
     };
-    xhr.onload = function () { if (xhr.status >= 200 && xhr.status < 300) resolve(); else reject(new Error('put')); };
-    xhr.onerror = function () { reject(new Error('put')); };
+    xhr.onload = function () { clearTimeout(stall); if (xhr.status >= 200 && xhr.status < 300) resolve(); else reject(new Error('put')); };
+    xhr.onerror = function () { clearTimeout(stall); reject(new Error('put')); };
+    xhr.onabort = function () { clearTimeout(stall); reject(new Error('abort')); };
     xhr.send(file);
   });
 }
@@ -1537,13 +1568,17 @@ function uploadViaServer(file, row) {
     xhr.open('POST', '/upload');
     xhr.setRequestHeader('x-file-name', encodeURIComponent(file.name));
     xhr.setRequestHeader('x-file-type', file.type || 'application/octet-stream');
+    var stall2 = setTimeout(function () { xhr.abort(); }, 60000);
     xhr.upload.onprogress = function (e) {
+      clearTimeout(stall2);
+      stall2 = setTimeout(function () { xhr.abort(); }, 60000);
       if (e.lengthComputable) {
         var p = Math.round(e.loaded / e.total * 100);
         setPct(row, p, p + '%');
-      }
+      } else setPct(row, 50, '上传中…');
     };
     xhr.onload = function () {
+      clearTimeout(stall2);
       if (xhr.status === 200) { setPct(row, 100, '✓ 完成'); resolve(true); }
       else {
         var msg = '上传失败';
@@ -1554,8 +1589,15 @@ function uploadViaServer(file, row) {
       }
     };
     xhr.onerror = function () {
+      clearTimeout(stall2);
       row.classList.add('err');
-      setPct(row, 100, '网络错误');
+      setPct(row, 100, '网络错误，请重试');
+      resolve(false);
+    };
+    xhr.onabort = function () {
+      clearTimeout(stall2);
+      row.classList.add('err');
+      setPct(row, 100, '上传超时，请换个网络重试');
       resolve(false);
     };
     xhr.send(file);
@@ -1672,9 +1714,15 @@ fab.addEventListener('click', function () { setSheet(!sheet.classList.contains('
 sheetMask.addEventListener('click', function () { setSheet(false); });
 document.addEventListener('click', function (e) {
   var up = e.target.closest('[data-upload]');
-  if (!up) return;
-  setSheet(false);
-  document.getElementById('in-' + up.dataset.upload).click();
+  if (up) {
+    // iOS 要求在用户手势内同步打开选择器：先 click，再关菜单
+    document.getElementById('in-' + up.dataset.upload).click();
+    setSheet(false);
+    return;
+  }
+  if (e.target.closest('[data-close-sheet]')) {
+    setTimeout(function () { setSheet(false); }, 350);
+  }
 });
 
 renderAll();
@@ -1697,6 +1745,20 @@ ${THEME_WIRE}
   });
 }
 
+// iPhone 的 HEVC .mov / HEIC 照片 type 经常为空，按扩展名补 mime，别拒绝
+function mimeOf(name: string, type?: string | null): string {
+  if (type && type !== "application/octet-stream") return type;
+  const ext = (name.split(".").pop() || "").toLowerCase();
+  const map: Record<string, string> = {
+    mov: "video/quicktime", mp4: "video/mp4", m4v: "video/x-m4v", mkv: "video/x-matroska",
+    webm: "video/webm", avi: "video/x-msvideo", heic: "image/heic", heif: "image/heif",
+    jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif",
+    webp: "image/webp", avif: "image/avif", mp3: "audio/mpeg", m4a: "audio/mp4",
+    wav: "audio/wav", pdf: "application/pdf",
+  };
+  return map[ext] || "application/octet-stream";
+}
+
 // ---------- 上传 ----------
 async function handleUpload(req: Request): Promise<Response> {
   // 前端把文件本身作为请求体发过来，文件名/类型放在请求头里。
@@ -1704,7 +1766,7 @@ async function handleUpload(req: Request): Promise<Response> {
   const rawName = req.headers.get("x-file-name");
   if (!rawName || !req.body) return Response.json({ error: "没有收到文件" }, { status: 400 });
   const name = decodeURIComponent(rawName).slice(0, 255);
-  const mime = req.headers.get("x-file-type") || "application/octet-stream";
+  const mime = mimeOf(name, req.headers.get("x-file-type"));
   const declared = Number(req.headers.get("content-length") || 0);
   if (declared > MAX_FILE_SIZE) return Response.json({ error: "文件超过 1GB 上限" }, { status: 413 });
   const id = newId();
@@ -1747,7 +1809,7 @@ async function handleUploadUrl(req: Request): Promise<Response> {
   const body = (await req.json().catch(() => ({}))) as { name?: string; type?: string; size?: number };
   const name = (body.name ?? "").trim();
   const size = Number(body.size ?? 0);
-  if (!name || !(size > 0)) return Response.json({ error: "缺少文件信息" }, { status: 400 });
+  if (!name || !(size >= 0)) return Response.json({ error: "缺少文件信息" }, { status: 400 });
   if (size > MAX_FILE_SIZE) return Response.json({ error: `文件太大了，单个文件上限 ${fmtSize(MAX_FILE_SIZE)}` }, { status: 413 });
   const id = newId();
   const url = s3.presign(id, { method: "PUT", expiresIn: 3600 });
@@ -1768,7 +1830,7 @@ async function handleComplete(req: Request): Promise<Response> {
     return Response.json({ error: "文件超过 1GB 上限" }, { status: 413 });
   }
   const rows = (await sql`
-    INSERT INTO file_meta (id, name, mime, size) VALUES (${id}, ${name}, ${body.type || "application/octet-stream"}, ${size})
+    INSERT INTO file_meta (id, name, mime, size) VALUES (${id}, ${name}, ${mimeOf(name, body.type)}, ${size})
     ON CONFLICT (id) DO NOTHING RETURNING id
   `) as { id: string }[];
   if (rows.length === 0) return Response.json({ error: "文件已登记" }, { status: 409 });
