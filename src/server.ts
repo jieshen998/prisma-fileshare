@@ -28,6 +28,9 @@ await sql`
 // 旧版的单文件分享密码列：保留列本身兼容旧表结构，私人云盘不再使用它，
 // 旧文件即使设过分享密码，登录后也能直接查看/下载。
 await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS password TEXT`;
+// 收藏 / 回收站：兼容加列，旧文件默认未收藏、不在回收站，数据零迁移。
+await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS fav BOOLEAN NOT NULL DEFAULT false`;
+await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ`;
 await sql`CREATE TABLE IF NOT EXISTS site_config (key TEXT PRIMARY KEY, value TEXT)`;
 
 function hashPassword(pw: string): string {
@@ -94,11 +97,14 @@ function newId(): string {
 
 const ID_RE = /^[a-z0-9]{1,64}$/;
 
-type FileRow = { id: string; name: string; mime: string; size: number; created_at: string };
+type FileRow = {
+  id: string; name: string; mime: string; size: number; created_at: string;
+  fav: boolean; deleted_at: string | null;
+};
 
 async function listFiles(): Promise<FileRow[]> {
   return (await sql`
-    SELECT id, name, mime, size, created_at FROM file_meta ORDER BY created_at DESC
+    SELECT id, name, mime, size, created_at, fav, deleted_at FROM file_meta ORDER BY created_at DESC
   `) as FileRow[];
 }
 
@@ -415,6 +421,8 @@ async function renderHome(url: URL): Promise<Response> {
     mime: f.mime,
     size: Number(f.size),
     created: new Date(f.created_at).getTime(),
+    fav: !!f.fav,
+    deleted: f.deleted_at ? new Date(f.deleted_at).getTime() : 0,
   }));
   // 嵌入 JSON 时转义 </script> 等危险序列，文件名再怪也冲不破页面
   const dataJson = JSON.stringify(data).replace(/</g, "\\u003c");
@@ -602,6 +610,159 @@ ${THEME_HEAD}
   .v-prev { left: 10px; } .v-next { right: 10px; }
   .v-nav:disabled { opacity: .22; }
   .v-count { text-align: center; color: rgba(255,255,255,.6); font-size: 12.5px; padding: 11px; letter-spacing: 1px; }
+
+  /* ===== MEGA 式结构：底部胶囊导航 / FAB / 主页 / 菜单 ===== */
+  .wrap { padding-bottom: 118px; }
+  .view { display: none; }
+  .view.on { display: block; animation: fadein .22s ease; }
+  @keyframes fadein { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: none; } }
+  .bottom-nav {
+    position: fixed; left: 50%; transform: translateX(-50%);
+    bottom: calc(14px + env(safe-area-inset-bottom)); z-index: 60;
+    display: flex; gap: 2px; padding: 6px;
+    background: var(--card-soft); backdrop-filter: blur(18px) saturate(1.5);
+    -webkit-backdrop-filter: blur(18px) saturate(1.5);
+    border: 1px solid var(--border); border-radius: 999px;
+    box-shadow: 0 16px 40px var(--shadow-card-hover), 0 4px 14px var(--shadow-card);
+  }
+  .nav-item {
+    border: 0; background: transparent; cursor: pointer; color: var(--muted);
+    display: flex; flex-direction: column; align-items: center; gap: 1px;
+    padding: 7px 20px 6px; border-radius: 999px; font-size: 11px; line-height: 1.25;
+    transition: all .16s;
+  }
+  .nav-item .ni { font-size: 19px; line-height: 1.15; filter: grayscale(.35); opacity: .8; }
+  .nav-item.on { background: var(--grad-tab); color: #fff; font-weight: 600; box-shadow: 0 6px 16px var(--shadow-accent); }
+  .nav-item.on .ni { filter: none; opacity: 1; }
+  @media (max-width: 560px) { .nav-item { padding: 6px 15px 5px; } }
+  #fab {
+    position: fixed; right: 18px; bottom: calc(96px + env(safe-area-inset-bottom)); z-index: 61;
+    width: 56px; height: 56px; border-radius: 50%; border: 0; cursor: pointer;
+    background: var(--grad-btn); color: #fff; font-size: 30px; font-weight: 300; line-height: 1;
+    box-shadow: 0 14px 32px var(--shadow-accent);
+    transition: transform .18s;
+  }
+  #fab:active { transform: scale(.94); }
+  #fab.open { transform: rotate(45deg); }
+  #sheet-mask {
+    position: fixed; inset: 0; background: rgba(8,14,26,.45); z-index: 62;
+    opacity: 0; pointer-events: none; transition: opacity .22s;
+  }
+  #sheet-mask.open { opacity: 1; pointer-events: auto; }
+  #sheet {
+    position: fixed; left: 50%; transform: translate(-50%, 24px); z-index: 63;
+    bottom: calc(16px + env(safe-area-inset-bottom));
+    width: min(440px, calc(100vw - 28px));
+    background: var(--card); border-radius: 24px; padding: 12px 12px 14px;
+    box-shadow: 0 24px 60px rgba(8,14,26,.35);
+    opacity: 0; pointer-events: none; transition: all .24s cubic-bezier(.2,.9,.3,1.05);
+  }
+  #sheet.open { opacity: 1; pointer-events: auto; transform: translate(-50%, 0); }
+  #sheet .grab { width: 44px; height: 5px; border-radius: 99px; background: var(--border); margin: 2px auto 10px; }
+  .sheet-item {
+    display: flex; align-items: center; gap: 14px; width: 100%;
+    border: 0; background: transparent; cursor: pointer; text-align: left;
+    padding: 14px 12px; border-radius: 16px; font-size: 15px; color: var(--text);
+    transition: background .14s;
+  }
+  .sheet-item:hover { background: var(--mini-hover-bg); }
+  .sheet-item .si {
+    width: 44px; height: 44px; border-radius: 50%; flex-shrink: 0;
+    background: var(--noimg-bg); display: flex; align-items: center; justify-content: center; font-size: 20px;
+  }
+  .sheet-item small { display: block; color: var(--faint); font-size: 12px; margin-top: 2px; }
+  .greet {
+    position: relative; overflow: hidden;
+    background: var(--grad-stats); color: #fff; border-radius: 22px;
+    padding: 22px; margin-bottom: 14px; box-shadow: 0 16px 36px var(--shadow-accent);
+  }
+  .greet::before, .greet::after { content: ""; position: absolute; border-radius: 50%; background: rgba(255,255,255,.14); }
+  .greet::before { width: 220px; height: 220px; right: -70px; top: -120px; }
+  .greet::after { width: 130px; height: 130px; right: 100px; bottom: -95px; background: rgba(255,255,255,.10); }
+  .greet > * { position: relative; z-index: 1; }
+  .greet-top { display: flex; align-items: center; gap: 14px; }
+  .avatar {
+    width: 52px; height: 52px; border-radius: 50%; flex-shrink: 0;
+    background: rgba(255,255,255,.92); color: var(--accent-text);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 24px; font-weight: 700; box-shadow: 0 6px 16px rgba(0,0,0,.18);
+  }
+  .greet h2 { font-size: 20px; font-weight: 700; letter-spacing: .4px; }
+  .greet .plan { font-size: 12px; opacity: .88; margin-top: 2px; letter-spacing: 1px; }
+  .greet .usage { font-size: 13px; opacity: .95; margin: 16px 0 8px; }
+  .usage-bar { height: 7px; border-radius: 99px; background: rgba(255,255,255,.28); overflow: hidden; }
+  .usage-fill { height: 100%; border-radius: 99px; background: #fff; width: 0%; transition: width .5s; }
+  .sec-title { font-size: 16px; font-weight: 700; color: var(--text-strong); margin: 22px 2px 12px; display: flex; align-items: baseline; gap: 8px; }
+  .sec-title .more { margin-left: auto; font-size: 12.5px; color: var(--accent-text); cursor: pointer; font-weight: 500; }
+  .quick { display: flex; gap: 8px; justify-content: space-between; padding: 4px 2px 2px; }
+  .quick button {
+    flex: 1; border: 0; background: transparent; cursor: pointer;
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
+    font-size: 12.5px; color: var(--text-soft);
+  }
+  .quick .qi {
+    width: 58px; height: 58px; border-radius: 50%;
+    background: var(--card); border: 1px solid var(--border-soft);
+    box-shadow: 0 5px 16px var(--shadow-card);
+    display: flex; align-items: center; justify-content: center; font-size: 25px;
+    transition: transform .15s, box-shadow .15s;
+  }
+  .quick button:hover .qi { transform: translateY(-2px); box-shadow: 0 10px 22px var(--shadow-card-hover); }
+  .recent-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 9px; }
+  @media (min-width: 700px) { .recent-grid { grid-template-columns: repeat(6, 1fr); } }
+  .star {
+    position: absolute; top: 6px; right: 6px; z-index: 2;
+    width: 32px; height: 32px; border-radius: 50%; border: 0; cursor: pointer;
+    background: rgba(10,18,32,.42); color: rgba(255,255,255,.85); font-size: 16px; line-height: 1;
+    display: flex; align-items: center; justify-content: center;
+    backdrop-filter: blur(4px); transition: all .14s;
+  }
+  .star.on { color: #fbbf24; background: rgba(10,18,32,.55); }
+  .star:active { transform: scale(1.18); }
+  .mini.starbtn.on { color: #d97706; border-color: #fcd34d; background: #fffbeb; }
+  .menu-card { background: var(--card); border-radius: 20px; box-shadow: 0 4px 18px var(--shadow-card); overflow: hidden; margin-bottom: 14px; }
+  .menu-row {
+    display: flex; align-items: center; gap: 14px; width: 100%;
+    padding: 16px 18px; border: 0; background: transparent; text-align: left;
+    font-size: 15px; color: var(--text); cursor: pointer;
+  }
+  .menu-row + .menu-row, .menu-row + .menu-sub, .menu-sub + .menu-row { border-top: 1px solid var(--border-soft); }
+  button.menu-row:hover { background: var(--mini-hover-bg); }
+  .menu-row .mi { font-size: 20px; width: 30px; text-align: center; flex-shrink: 0; }
+  .menu-row .mt { flex: 1; min-width: 0; }
+  .menu-row .mt small { display: block; color: var(--faint); font-size: 12.5px; margin-top: 2px; }
+  .menu-row .chev { color: var(--faint2); font-size: 18px; }
+  .menu-sub { padding: 4px 18px 18px 62px; }
+  .theme-list { display: flex; flex-direction: column; gap: 4px; padding: 6px 12px 12px; }
+  .theme-opt {
+    display: flex; align-items: center; gap: 12px; border: 0; background: transparent; cursor: pointer;
+    padding: 10px 10px; border-radius: 14px; font-size: 14.5px; color: var(--text); text-align: left;
+  }
+  .theme-opt:hover { background: var(--mini-hover-bg); }
+  .theme-opt .sw { width: 30px; height: 30px; border-radius: 50%; flex-shrink: 0; box-shadow: 0 3px 9px rgba(15,23,42,.25); }
+  .theme-opt .chk { margin-left: auto; color: var(--accent-text); font-weight: 700; opacity: 0; }
+  .theme-opt.on .chk { opacity: 1; }
+  .menu-row.danger { color: #dc2626; }
+  .switch { position: relative; width: 52px; height: 31px; flex-shrink: 0; cursor: pointer; }
+  .switch input { display: none; }
+  .switch .track {
+    position: absolute; inset: 0; border-radius: 999px; background: var(--border);
+    transition: background .2s;
+  }
+  .switch .track::after {
+    content: ""; position: absolute; top: 2.5px; left: 3px; width: 26px; height: 26px;
+    border-radius: 50%; background: #fff; box-shadow: 0 2px 7px rgba(15,23,42,.3);
+    transition: transform .2s;
+  }
+  .switch input:checked + .track { background: var(--grad-tab); }
+  .switch input:checked + .track::after { transform: translateX(20px); }
+  .menu-note { padding: 12px 18px 16px 62px; color: var(--muted); font-size: 12.5px; line-height: 1.75; }
+  .trash-note { color: var(--muted); font-size: 13px; line-height: 1.8; margin: 2px 2px 14px; }
+  .page-title { font-size: 21px; font-weight: 700; color: var(--text-strong); margin: 2px 2px 14px; display: flex; align-items: center; gap: 10px; }
+  .back-btn {
+    border: 1px solid var(--border); background: var(--card-soft); color: var(--text-soft);
+    width: 36px; height: 36px; border-radius: 50%; cursor: pointer; font-size: 17px; flex-shrink: 0;
+  }
 </style>
 </head>
 <body>
@@ -610,42 +771,128 @@ ${THEME_HEAD}
     <span class="brand"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19a4.5 4.5 0 0 0 .42-8.98 6 6 0 0 0-11.7 1.62A4 4 0 0 0 7 19h10.5z" fill="rgba(255,255,255,.18)"/><path d="M12 12v6"/><path d="m9.5 14.5 2.5-2.5 2.5 2.5"/></svg></span><div><h1>我的云盘</h1><div class="tagline">私人云盘 · 随手备份，随处查看</div></div>
     <span class="spacer"></span>
     ${THEME_DOTS}
-    <form method="post" action="/logout"><button class="ghost" type="submit">退出登录</button></form>
   </header>
   <div id="banner">${esc(banner)}</div>
-  <div class="stats">
-    <div><div class="num" id="st-size">-</div><div class="lab">已用空间</div></div>
-    <div><div class="num" id="st-count">-</div><div class="lab">文件总数</div></div>
-    <div><div class="num" id="st-media">-</div><div class="lab">图片 / 视频</div></div>
-  </div>
-  <div id="drop">
-    <div class="big">⬆️ 点击选择，或把文件拖到这里</div>
-    <div class="small">可一次多选照片、视频、文件 · 单个上限 1GB（建议 100MB 以内更快更稳）</div>
-    <input id="file" type="file" multiple style="display:none">
-  </div>
   <div id="uploads"></div>
-  <div class="toolbar">
-    <button class="tab on" data-f="all">全部</button>
-    <button class="tab" data-f="image">图片</button>
-    <button class="tab" data-f="video">视频</button>
-    <button class="tab" data-f="file">文件</button>
-    <input id="search" type="search" placeholder="搜索文件名…">
-  </div>
-  <div id="list"></div>
-  <details class="settings">
-    <summary>⚙️ 设置</summary>
-    <form class="pwform" method="post" action="/change-password">
-      <input type="password" name="old" placeholder="当前密码" autocomplete="current-password" required>
-      <input type="password" name="new" placeholder="新密码（至少 6 位）" autocomplete="new-password" required>
-      <button type="submit">修改登录密码</button>
-    </form>
-  </details>
+
+  <!-- 主页 -->
+  <section class="view on" id="view-home">
+    <div class="greet">
+      <div class="greet-top">
+        <div class="avatar">E</div>
+        <div><h2>你好，Ethan</h2><div class="plan">私人云盘 · 仅本人可见</div></div>
+      </div>
+      <div class="usage" id="greet-usage">正在统计…</div>
+      <div class="usage-bar"><div class="usage-fill" id="greet-bar"></div></div>
+    </div>
+    <div class="quick">
+      <button type="button" data-upload="photo"><span class="qi">🖼️</span>上传照片</button>
+      <button type="button" data-upload="camera"><span class="qi">📷</span>拍照上传</button>
+      <button type="button" data-upload="file"><span class="qi">📁</span>上传文件</button>
+      <button type="button" data-goto="media"><span class="qi">🎞️</span>查看媒体</button>
+    </div>
+    <div class="sec-title">⭐ 收藏<span class="more" data-goto-fav>查看全部 ›</span></div>
+    <div id="home-fav"></div>
+    <div class="sec-title">近期<span class="more" data-goto="drive">全部文件 ›</span></div>
+    <div id="home-recent"></div>
+  </section>
+
+  <!-- 云盘 -->
+  <section class="view" id="view-drive">
+    <div class="stats">
+      <div><div class="num" id="st-size">-</div><div class="lab">已用空间</div></div>
+      <div><div class="num" id="st-count">-</div><div class="lab">文件总数</div></div>
+      <div><div class="num" id="st-media">-</div><div class="lab">图片 / 视频</div></div>
+    </div>
+    <div id="drop">
+      <div class="big">⬆️ 点击选择，或把文件拖到这里</div>
+      <div class="small">可一次多选照片、视频、文件 · 单个上限 1GB（建议 100MB 以内更快更稳）</div>
+    </div>
+    <div class="toolbar">
+      <button class="tab on" data-f="all">全部</button>
+      <button class="tab" data-f="fav">⭐ 收藏</button>
+      <button class="tab" data-f="image">图片</button>
+      <button class="tab" data-f="video">视频</button>
+      <button class="tab" data-f="file">文件</button>
+      <input id="search" type="search" placeholder="搜索文件名…">
+    </div>
+    <div id="list"></div>
+  </section>
+
+  <!-- 媒体 -->
+  <section class="view" id="view-media">
+    <div class="page-title">媒体</div>
+    <div id="media-list"></div>
+  </section>
+
+  <!-- 菜单 -->
+  <section class="view" id="view-menu">
+    <div class="page-title">菜单</div>
+    <div class="menu-card">
+      <div class="menu-row"><span class="mi">💾</span><span class="mt">存储空间<small id="menu-storage">-</small></span></div>
+      <button type="button" class="menu-row" data-goto="trash"><span class="mi">🗑️</span><span class="mt">回收站<small id="menu-trash">-</small></span><span class="chev">›</span></button>
+    </div>
+    <div class="menu-card">
+      <div class="menu-row"><span class="mi">🎨</span><span class="mt">主题风格<small>点选即切换，自动记住</small></span></div>
+      <div class="theme-list">
+        <button type="button" class="theme-opt" data-theme-set="blue"><span class="sw td-blue"></span>清爽蓝<span class="chk">✓</span></button>
+        <button type="button" class="theme-opt" data-theme-set="dark"><span class="sw td-dark"></span>深夜黑<span class="chk">✓</span></button>
+        <button type="button" class="theme-opt" data-theme-set="orange"><span class="sw td-orange"></span>暖阳橙<span class="chk">✓</span></button>
+        <button type="button" class="theme-opt" data-theme-set="mint"><span class="sw td-mint"></span>薄荷绿<span class="chk">✓</span></button>
+      </div>
+    </div>
+    <div class="menu-card">
+      <div class="menu-row"><span class="mi">⚙️</span><span class="mt">高级</span></div>
+      <label class="menu-row" style="cursor:pointer"><span class="mi">🖼️</span><span class="mt">保存图片到照片<small>点「保存到相册」时优先弹出系统面板存入照片</small></span><span class="switch"><input type="checkbox" id="pref-save-photo"><span class="track"></span></span></label>
+      <label class="menu-row" style="cursor:pointer"><span class="mi">🎬</span><span class="mt">保存视频到照片<small>点「保存到相册」时优先弹出系统面板存入照片</small></span><span class="switch"><input type="checkbox" id="pref-save-video"><span class="track"></span></span></label>
+      <div class="menu-note">说明：网页版没法像 App 那样自动把文件写进相册。打开开关后，点「保存到相册」会弹出手机的系统分享面板，在里面选「存储图像 / 存储视频」就能存进照片；关掉则直接下载到文件。偏好只存在这台设备的浏览器里。</div>
+    </div>
+    <div class="menu-card">
+      <div class="menu-row"><span class="mi">🔒</span><span class="mt">修改登录密码</span></div>
+      <div class="menu-sub">
+        <form class="pwform" method="post" action="/change-password" style="margin-top:0">
+          <input type="password" name="old" placeholder="当前密码" autocomplete="current-password" required>
+          <input type="password" name="new" placeholder="新密码（至少 6 位）" autocomplete="new-password" required>
+          <button type="submit">修改</button>
+        </form>
+      </div>
+      <form method="post" action="/logout"><button type="submit" class="menu-row danger"><span class="mi">🚪</span><span class="mt">退出登录</span></button></form>
+    </div>
+  </section>
+
+  <!-- 回收站 -->
+  <section class="view" id="view-trash">
+    <div class="page-title"><button type="button" class="back-btn" data-goto="menu">‹</button>回收站</div>
+    <div class="trash-note">删除的文件先放这里，可以恢复；彻底删除后就找不回来了。回收站里的文件仍占存储空间。</div>
+    <div id="trash-list"></div>
+  </section>
+
   <footer>私人云盘 · 只有登录后才能查看，没有分享链接<br>免费档每月下载流量约 10GB，超了当月暂停、下月恢复</footer>
 </div>
+
+<nav class="bottom-nav">
+  <button type="button" class="nav-item on" data-nav="home"><span class="ni">🏠</span>主页</button>
+  <button type="button" class="nav-item" data-nav="drive"><span class="ni">☁️</span>云盘</button>
+  <button type="button" class="nav-item" data-nav="media"><span class="ni">🖼️</span>媒体</button>
+  <button type="button" class="nav-item" data-nav="menu"><span class="ni">☰</span>菜单</button>
+</nav>
+<button type="button" id="fab" aria-label="上传">+</button>
+<div id="sheet-mask"></div>
+<div id="sheet">
+  <div class="grab"></div>
+  <button type="button" class="sheet-item" data-upload="photo"><span class="si">🖼️</span><span>从照片中选择<small>图片和视频，可多选</small></span></button>
+  <button type="button" class="sheet-item" data-upload="camera"><span class="si">📷</span><span>拍照<small>拍完直接上传备份</small></span></button>
+  <button type="button" class="sheet-item" data-upload="file"><span class="si">📁</span><span>从文件中导入<small>任意文件，可多选</small></span></button>
+</div>
+<input id="in-photo" type="file" accept="image/*,video/*" multiple style="display:none">
+<input id="in-camera" type="file" accept="image/*" capture="environment" style="display:none">
+<input id="in-file" type="file" multiple style="display:none">
 <div id="toast"></div>
 <div id="viewer">
   <div class="v-bar">
     <div class="v-name" id="v-name"></div>
+    <button class="v-btn" id="v-star">☆ 收藏</button>
+    <button class="v-btn" id="v-save">保存到相册</button>
     <a class="v-btn" id="v-dl" href="#">下载</a>
     <button class="v-btn del" id="v-del">删除</button>
     <button class="v-btn" id="v-close">✕ 关闭</button>
@@ -706,17 +953,31 @@ function toast(text) {
   toastTimer = setTimeout(function () { el.classList.remove('show'); }, 2600);
 }
 
+function activeFiles() { return FILES.filter(function (f) { return !f.deleted; }); }
+function trashFiles() { return FILES.filter(function (f) { return f.deleted; }); }
 function renderStats() {
-  var total = 0, imgs = 0, vids = 0;
-  FILES.forEach(function (f) {
+  var total = 0, imgs = 0, vids = 0, trashSize = 0;
+  var act = activeFiles();
+  act.forEach(function (f) {
     total += f.size;
     var k = kind(f);
     if (k === 'image') imgs++;
     if (k === 'video') vids++;
   });
+  trashFiles().forEach(function (f) { trashSize += f.size; });
   document.getElementById('st-size').textContent = fmtSize(total);
-  document.getElementById('st-count').textContent = FILES.length;
+  document.getElementById('st-count').textContent = act.length;
   document.getElementById('st-media').textContent = imgs + ' / ' + vids;
+  document.getElementById('greet-usage').textContent =
+    '已使用 ' + fmtSize(total) + ' · 共 ' + act.length + ' 个文件（图片 ' + imgs + ' · 视频 ' + vids + '）';
+  // 进度条以每月约 10GB 下载流量为参照刻度（不是存储总容量）
+  document.getElementById('greet-bar').style.width =
+    Math.min(100, Math.max(3, total / 10737418240 * 100)) + '%';
+  document.getElementById('menu-storage').textContent =
+    '已用 ' + fmtSize(total) + ' · ' + act.length + ' 个文件';
+  var tc = trashFiles().length;
+  document.getElementById('menu-trash').textContent =
+    tc ? tc + ' 个文件 · ' + fmtSize(trashSize) : '空';
 }
 
 function tileHtml(f) {
@@ -727,10 +988,12 @@ function tileHtml(f) {
   } else {
     thumb = '<video preload="metadata" muted playsinline src="/view/' + f.id + '#t=0.1"></video><div class="play">▶</div>';
   }
-  return '<div class="tile"><div class="thumb" data-open="' + f.id + '">' + thumb + '</div>' +
+  return '<div class="tile"><div class="thumb" data-open="' + f.id + '">' + thumb +
+    '<button type="button" class="star' + (f.fav ? ' on' : '') + '" data-fav="' + f.id + '" title="收藏">' + (f.fav ? '★' : '☆') + '</button></div>' +
     '<div class="tile-meta"><div class="tile-name" title="' + esc(f.name) + '">' + esc(f.name) + '</div>' +
     '<div class="tile-sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.created) + '</div>' +
-    '<div class="tile-btns"><a class="mini" href="/download/' + f.id + '">下载</a>' +
+    '<div class="tile-btns"><button type="button" class="mini" data-save="' + f.id + '">保存到相册</button>' +
+    '<a class="mini" href="/download/' + f.id + '">下载</a>' +
     '<button class="mini del" data-del="' + f.id + '">删除</button></div></div></div>';
 }
 function rowHtml(f) {
@@ -739,6 +1002,7 @@ function rowHtml(f) {
   return '<div class="row"><div class="ico">' + icon(f) + '</div>' +
     '<div class="meta"><div class="name" title="' + esc(f.name) + '">' + esc(f.name) + '</div>' +
     '<div class="sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.created) + '</div></div>' +
+    '<button class="mini starbtn' + (f.fav ? ' on' : '') + '" data-fav="' + f.id + '">' + (f.fav ? '★' : '☆') + '</button>' +
     (openable ? '<button class="mini" data-open="' + f.id + '">打开</button>' : '') +
     '<a class="mini" href="/download/' + f.id + '">下载</a>' +
     '<button class="mini del" data-del="' + f.id + '">删除</button></div>';
@@ -746,8 +1010,9 @@ function rowHtml(f) {
 
 function render() {
   renderStats();
-  var list = FILES.filter(function (f) {
+  var list = activeFiles().filter(function (f) {
     var k = kind(f);
+    if (filter === 'fav' && !f.fav) return false;
     if (filter === 'image' && k !== 'image') return false;
     if (filter === 'video' && k !== 'video') return false;
     if (filter === 'file' && (k === 'image' || k === 'video')) return false;
@@ -757,7 +1022,7 @@ function render() {
   var box = document.getElementById('list');
   if (!list.length) {
     box.innerHTML = '<div class="empty"><div class="big">☁️</div>' +
-      (FILES.length ? '没有符合条件的文件' : '云盘还是空的，上传第一批照片试试') + '</div>';
+      (activeFiles().length ? (filter === 'fav' ? '还没有收藏，点文件上的 ☆ 就能收藏' : '没有符合条件的文件') : '云盘还是空的，点右下角 + 上传第一批照片试试') + '</div>';
     return;
   }
   // 按月份分组（FILES 已按时间倒序）
@@ -794,15 +1059,22 @@ document.getElementById('search').addEventListener('input', function (e) {
 });
 
 // ---------- 查看器（大图 / 视频 / 音频 / PDF，可左右切换） ----------
+var currentView = 'home';
 function openViewer(id) {
-  // 切换范围 = 当前筛选下所有可打开的文件（图片/视频/音频/PDF），按显示顺序
+  // 切换范围按当前页面：媒体页只切媒体、回收站只切回收站、云盘按筛选、主页全部
   viewList = FILES.filter(function (f) {
     var k = kind(f);
     if (k === 'file') return false;
-    if (filter === 'image' && k !== 'image') return false;
-    if (filter === 'video' && k !== 'video') return false;
-    if (filter === 'file') return false;
-    if (keyword && f.name.toLowerCase().indexOf(keyword) < 0) return false;
+    if (currentView === 'trash') return !!f.deleted;
+    if (f.deleted) return false;
+    if (currentView === 'media') return k === 'image' || k === 'video';
+    if (currentView === 'drive') {
+      if (filter === 'fav' && !f.fav) return false;
+      if (filter === 'image' && k !== 'image') return false;
+      if (filter === 'video' && k !== 'video') return false;
+      if (filter === 'file') return false;
+      if (keyword && f.name.toLowerCase().indexOf(keyword) < 0) return false;
+    }
     return true;
   });
   viewIdx = viewList.findIndex(function (f) { return f.id === id; });
@@ -822,6 +1094,9 @@ function showCurrent() {
   else media.innerHTML = '<iframe src="' + url + '"></iframe>';
   document.getElementById('v-name').textContent = f.name + ' · ' + fmtSize(f.size);
   document.getElementById('v-dl').href = '/download/' + f.id;
+  document.getElementById('v-star').textContent = f.fav ? '★ 已收藏' : '☆ 收藏';
+  document.getElementById('v-del').textContent = f.deleted ? '彻底删除' : '删除';
+  document.getElementById('v-save').style.display = (k === 'image' || k === 'video') ? '' : 'none';
   document.getElementById('v-count').textContent = (viewIdx + 1) + ' / ' + viewList.length;
   document.getElementById('v-prev').disabled = viewIdx <= 0;
   document.getElementById('v-next').disabled = viewIdx >= viewList.length - 1;
@@ -860,21 +1135,76 @@ document.getElementById('v-stage').addEventListener('touchend', function (e) {
 
 // ---------- 删除（二次确认） ----------
 async function deleteFile(f, inViewer) {
-  if (!confirm('删除「' + f.name + '」？删了就找不回来了。')) return;
+  if (f.deleted) return purgeFile(f, inViewer);
+  if (!confirm('把「' + f.name + '」移到回收站？之后还能恢复。')) return;
   try {
     var r = await fetch('/delete/' + f.id, { method: 'POST' });
     if (!r.ok) throw new Error('del');
-    FILES = FILES.filter(function (x) { return x.id !== f.id; });
-    toast('已删除');
+    f.deleted = Date.now();
+    toast('已移到回收站');
     if (inViewer) {
       viewList = viewList.filter(function (x) { return x.id !== f.id; });
       if (!viewList.length) closeViewer();
       else { if (viewIdx >= viewList.length) viewIdx = viewList.length - 1; showCurrent(); }
     }
-    render();
+    renderAll();
   } catch (e) { toast('删除失败，稍后再试'); }
 }
-document.getElementById('list').addEventListener('click', function (e) {
+async function purgeFile(f, inViewer) {
+  if (!confirm('彻底删除「' + f.name + '」？这回真找不回来了。')) return;
+  try {
+    var r = await fetch('/purge/' + f.id, { method: 'POST' });
+    if (!r.ok) throw new Error('purge');
+    FILES = FILES.filter(function (x) { return x.id !== f.id; });
+    toast('已彻底删除');
+    if (inViewer) {
+      viewList = viewList.filter(function (x) { return x.id !== f.id; });
+      if (!viewList.length) closeViewer();
+      else { if (viewIdx >= viewList.length) viewIdx = viewList.length - 1; showCurrent(); }
+    }
+    renderAll();
+  } catch (e) { toast('删除失败，稍后再试'); }
+}
+async function restoreFile(f) {
+  try {
+    var r = await fetch('/restore/' + f.id, { method: 'POST' });
+    if (!r.ok) throw new Error('restore');
+    f.deleted = 0;
+    toast('已恢复到云盘');
+    renderAll();
+  } catch (e) { toast('恢复失败，稍后再试'); }
+}
+async function toggleFav(f) {
+  try {
+    var r = await fetch('/fav/' + f.id, { method: 'POST' });
+    if (!r.ok) throw new Error('fav');
+    var j = await r.json();
+    f.fav = !!j.fav;
+    toast(f.fav ? '已收藏 ⭐' : '已取消收藏');
+    renderAll();
+    if (document.getElementById('viewer').classList.contains('open')) showCurrent();
+  } catch (e) { toast('操作失败，稍后再试'); }
+}
+document.addEventListener('click', function (e) {
+  var fav = e.target.closest('[data-fav]');
+  if (fav) {
+    e.stopPropagation();
+    var ff = FILES.find(function (x) { return x.id === fav.dataset.fav; });
+    if (ff) toggleFav(ff);
+    return;
+  }
+  var res = e.target.closest('[data-restore]');
+  if (res) {
+    var rf = FILES.find(function (x) { return x.id === res.dataset.restore; });
+    if (rf) restoreFile(rf);
+    return;
+  }
+  var pur = e.target.closest('[data-purge]');
+  if (pur) {
+    var pf = FILES.find(function (x) { return x.id === pur.dataset.purge; });
+    if (pf) purgeFile(pf, false);
+    return;
+  }
   var open = e.target.closest('[data-open]');
   if (open) { openViewer(open.dataset.open); return; }
   var del = e.target.closest('[data-del]');
@@ -883,13 +1213,70 @@ document.getElementById('list').addEventListener('click', function (e) {
     if (f) deleteFile(f, false);
   }
 });
+// ---------- 保存到相册（Web Share 优先，下载回退） ----------
+function savePref(kindName) {
+  try { return localStorage.getItem('drive-save-' + kindName) !== '0'; } catch (e) { return true; }
+}
+function setSavePref(kindName, on) {
+  try { localStorage.setItem('drive-save-' + kindName, on ? '1' : '0'); } catch (e) {}
+}
+['photo', 'video'].forEach(function (k) {
+  var el = document.getElementById('pref-save-' + k);
+  if (!el) return;
+  el.checked = savePref(k);
+  el.addEventListener('change', function () {
+    setSavePref(k, el.checked);
+    toast(el.checked ? '已打开：保存时弹出系统面板存入照片' : '已关掉：保存时直接下载到文件');
+  });
+});
+async function saveToPhotos(f) {
+  var k = kind(f);
+  var prefOn = savePref(k === 'video' ? 'video' : 'photo');
+  if (prefOn && navigator.share && navigator.canShare) {
+    try {
+      toast('正在准备文件…');
+      var r = await fetch('/view/' + f.id);
+      if (!r.ok) throw new Error('fetch');
+      var blob = await r.blob();
+      var file = new File([blob], f.name, { type: f.mime || blob.type });
+      if (navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file] });
+        toast('在系统面板里选「存储' + (k === 'video' ? '视频' : '图像') + '」即可存进照片');
+        return;
+      }
+    } catch (e) {
+      if (e && e.name === 'AbortError') return; // 用户自己取消了分享面板
+      // 其他失败走下载回退
+    }
+  }
+  var a = document.createElement('a');
+  a.href = '/download/' + f.id;
+  a.download = f.name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  toast(prefOn ? '这台设备不支持直接存相册，已改为下载到文件' : '已开始下载到文件');
+}
+document.addEventListener('click', function (e) {
+  var sv = e.target.closest('[data-save]');
+  if (!sv) return;
+  var f = FILES.find(function (x) { return x.id === sv.dataset.save; });
+  if (f) saveToPhotos(f);
+});
+document.getElementById('v-save').addEventListener('click', function () {
+  var f = viewList[viewIdx];
+  if (f) saveToPhotos(f);
+});
+document.getElementById('v-star').addEventListener('click', function () {
+  var f = viewList[viewIdx];
+  if (f) toggleFav(f);
+});
 
 // ---------- 批量上传（逐个传，各自显示进度） ----------
 var drop = document.getElementById('drop');
-var input = document.getElementById('file');
 var queue = [];
 var uploading = false;
-drop.addEventListener('click', function () { input.click(); });
+drop.addEventListener('click', function () { document.getElementById('in-file').click(); });
 drop.addEventListener('dragover', function (e) { e.preventDefault(); drop.classList.add('over'); });
 drop.addEventListener('dragleave', function () { drop.classList.remove('over'); });
 drop.addEventListener('drop', function (e) {
@@ -897,7 +1284,10 @@ drop.addEventListener('drop', function (e) {
   drop.classList.remove('over');
   enqueue(e.dataTransfer.files);
 });
-input.addEventListener('change', function () { enqueue(input.files); input.value = ''; });
+['in-photo', 'in-camera', 'in-file'].forEach(function (id) {
+  var el = document.getElementById(id);
+  el.addEventListener('change', function () { enqueue(el.files); el.value = ''; });
+});
 
 function enqueue(fileList) {
   var box = document.getElementById('uploads');
@@ -924,6 +1314,7 @@ async function pump() {
   uploading = false;
   if (done) {
     toast('上传完成 ' + done + ' 个' + (failed ? '，失败 ' + failed + ' 个' : ''));
+    try { sessionStorage.setItem('drive-view', currentView); } catch (e) {}
     setTimeout(function () { location.reload(); }, 700);
   } else if (failed) {
     toast('上传失败，请检查网络后重试');
@@ -1009,7 +1400,132 @@ function uploadViaServer(file, row) {
   });
 }
 
-render();
+
+// ---------- 主页 / 媒体 / 回收站渲染 ----------
+function miniTile(f) {
+  var k = kind(f);
+  var thumb;
+  if (k === 'image') thumb = '<img loading="lazy" src="/view/' + f.id + '" alt="" onerror="this.outerHTML=\\'<div class=noimg>🖼️</div>\\'">';
+  else if (k === 'video') thumb = '<video preload="metadata" muted playsinline src="/view/' + f.id + '#t=0.1"></video><div class="play">▶</div>';
+  else thumb = '<div class="noimg">' + icon(f) + '</div>';
+  var open = (k !== 'file') ? ' data-open="' + f.id + '"' : '';
+  return '<div class="tile"><div class="thumb"' + open + '>' + thumb +
+    '<button type="button" class="star' + (f.fav ? ' on' : '') + '" data-fav="' + f.id + '">' + (f.fav ? '★' : '☆') + '</button></div>' +
+    '<div class="tile-meta"><div class="tile-name" title="' + esc(f.name) + '">' + esc(f.name) + '</div>' +
+    '<div class="tile-sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.created) + '</div></div></div>';
+}
+function renderHome() {
+  var act = activeFiles();
+  var favs = act.filter(function (f) { return f.fav; }).slice(0, 6);
+  document.getElementById('home-fav').innerHTML = favs.length
+    ? '<div class="recent-grid">' + favs.map(miniTile).join('') + '</div>'
+    : '<div class="empty" style="padding:18px 0">还没有收藏，点文件右上角的 ☆ 就能收藏</div>';
+  var recent = act.slice(0, 6);
+  document.getElementById('home-recent').innerHTML = recent.length
+    ? '<div class="recent-grid">' + recent.map(miniTile).join('') + '</div>'
+    : '<div class="empty"><div class="big">☁️</div>云盘还是空的，点右下角 + 上传第一批照片试试</div>';
+}
+function renderMedia() {
+  var media = activeFiles().filter(function (f) { var k = kind(f); return k === 'image' || k === 'video'; });
+  var box = document.getElementById('media-list');
+  if (!media.length) {
+    box.innerHTML = '<div class="empty"><div class="big">🎞️</div>还没有图片和视频</div>';
+    return;
+  }
+  var groups = [], cur = null;
+  media.forEach(function (f) {
+    var d = new Date(f.created);
+    var key = d.getFullYear() + '年' + (d.getMonth() + 1) + '月';
+    if (!cur || cur.key !== key) { cur = { key: key, items: [] }; groups.push(cur); }
+    cur.items.push(f);
+  });
+  box.innerHTML = groups.map(function (g) {
+    return '<div class="month">' + g.key + '<span class="cnt">' + g.items.length + ' 个</span></div>' +
+      '<div class="grid">' + g.items.map(tileHtml).join('') + '</div>';
+  }).join('');
+}
+function renderTrash() {
+  var trash = trashFiles().slice().sort(function (a, b) { return b.deleted - a.deleted; });
+  var box = document.getElementById('trash-list');
+  if (!trash.length) {
+    box.innerHTML = '<div class="empty"><div class="big">🗑️</div>回收站是空的</div>';
+    return;
+  }
+  box.innerHTML = '<div class="rows">' + trash.map(function (f) {
+    var k = kind(f);
+    var openable = (k !== 'file');
+    return '<div class="row"><div class="ico">' + (k === 'image' ? '🖼️' : k === 'video' ? '🎬' : icon(f)) + '</div>' +
+      '<div class="meta"><div class="name" title="' + esc(f.name) + '">' + esc(f.name) + '</div>' +
+      '<div class="sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.deleted) + ' 删除</div></div>' +
+      (openable ? '<button class="mini" data-open="' + f.id + '">查看</button>' : '') +
+      '<button class="mini" data-restore="' + f.id + '">恢复</button>' +
+      '<button class="mini del" data-purge="' + f.id + '">彻底删除</button></div>';
+  }).join('') + '</div>';
+}
+function renderAll() {
+  render();
+  renderHome();
+  renderMedia();
+  renderTrash();
+}
+
+// ---------- 底部导航 / 页面切换 ----------
+function showView(v) {
+  currentView = v;
+  ['home', 'drive', 'media', 'menu', 'trash'].forEach(function (x) {
+    document.getElementById('view-' + x).classList.toggle('on', x === v);
+  });
+  var navKey = (v === 'trash') ? 'menu' : v;
+  document.querySelectorAll('.nav-item').forEach(function (n) {
+    n.classList.toggle('on', n.dataset.nav === navKey);
+  });
+  window.scrollTo(0, 0);
+}
+document.querySelectorAll('.nav-item').forEach(function (n) {
+  n.addEventListener('click', function () { showView(n.dataset.nav); });
+});
+document.addEventListener('click', function (e) {
+  var go = e.target.closest('[data-goto]');
+  if (go) { showView(go.dataset.goto); return; }
+  if (e.target.closest('[data-goto-fav]')) {
+    showView('drive');
+    document.querySelectorAll('.tab').forEach(function (t) {
+      t.classList.toggle('on', t.dataset.f === 'fav');
+    });
+    filter = 'fav';
+    render();
+  }
+});
+
+// ---------- 悬浮 + 按钮与上传菜单 ----------
+var fab = document.getElementById('fab');
+var sheet = document.getElementById('sheet');
+var sheetMask = document.getElementById('sheet-mask');
+function setSheet(open) {
+  sheet.classList.toggle('open', open);
+  sheetMask.classList.toggle('open', open);
+  fab.classList.toggle('open', open);
+}
+fab.addEventListener('click', function () { setSheet(!sheet.classList.contains('open')); });
+sheetMask.addEventListener('click', function () { setSheet(false); });
+document.addEventListener('click', function (e) {
+  var up = e.target.closest('[data-upload]');
+  if (!up) return;
+  setSheet(false);
+  document.getElementById('in-' + up.dataset.upload).click();
+});
+
+renderAll();
+// 改密码结果提示在菜单页；上传刷新后回到刚才的页面
+(function () {
+  var banner = document.getElementById('banner');
+  if (banner && banner.textContent.trim()) { showView('menu'); return; }
+  try {
+    var v = sessionStorage.getItem('drive-view');
+    sessionStorage.removeItem('drive-view');
+    if (v && v !== 'home') showView(v);
+  } catch (e) {}
+})();
 </script>
 ${THEME_WIRE}
 </body>
@@ -1152,11 +1668,28 @@ async function handleFile(id: string, req: Request, inline: boolean): Promise<Re
   });
 }
 
+// 删除先进回收站（软删除，只打标记，桶文件不动），彻底删除才真删
 async function handleDelete(id: string): Promise<Response> {
+  if (!ID_RE.test(id)) return Response.json({ error: "文件不存在" }, { status: 404 });
+  await sql`UPDATE file_meta SET deleted_at = now() WHERE id = ${id}`;
+  return Response.json({ ok: true });
+}
+async function handleRestore(id: string): Promise<Response> {
+  if (!ID_RE.test(id)) return Response.json({ error: "文件不存在" }, { status: 404 });
+  await sql`UPDATE file_meta SET deleted_at = NULL WHERE id = ${id}`;
+  return Response.json({ ok: true });
+}
+async function handlePurge(id: string): Promise<Response> {
   if (!ID_RE.test(id)) return Response.json({ error: "文件不存在" }, { status: 404 });
   await sql`DELETE FROM file_meta WHERE id = ${id}`;
   await s3.delete(id);
   return Response.json({ ok: true });
+}
+async function handleFav(id: string): Promise<Response> {
+  if (!ID_RE.test(id)) return Response.json({ error: "文件不存在" }, { status: 404 });
+  const rows = (await sql`UPDATE file_meta SET fav = NOT fav WHERE id = ${id} RETURNING fav`) as { fav: boolean }[];
+  if (!rows.length) return Response.json({ error: "文件不存在" }, { status: 404 });
+  return Response.json({ ok: true, fav: !!rows[0]!.fav });
 }
 
 // ---------- 路由：除登录/首次设密码外，全部要求登录 ----------
@@ -1195,6 +1728,9 @@ Bun.serve({
       if ((req.method === "GET" || req.method === "HEAD") && path.startsWith("/download/"))
         return await handleFile(path.slice(10), req, false);
       if (req.method === "POST" && path.startsWith("/delete/")) return await handleDelete(path.slice(8));
+      if (req.method === "POST" && path.startsWith("/restore/")) return await handleRestore(path.slice(9));
+      if (req.method === "POST" && path.startsWith("/purge/")) return await handlePurge(path.slice(7));
+      if (req.method === "POST" && path.startsWith("/fav/")) return await handleFav(path.slice(5));
       // 旧版分享链接（/f/、/unlock/、/set-file-password/、/set-password）已全部移除，统一 404
       return new Response("Not Found", { status: 404 });
     } catch (e) {
