@@ -38,6 +38,8 @@ await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS folder TEXT`;
 // 分片大文件（>900MB）：parts 存分片清单 JSON [{key,size}...]，桶里每片一个对象；
 // 普通文件 parts 为 NULL，行为与以前完全一致。
 await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS parts TEXT`;
+// 标签：JSON 数组文本，旧文件默认无标签，兼容加列零迁移。
+await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS tags TEXT NOT NULL DEFAULT '[]'`;
 await sql`
   CREATE TABLE IF NOT EXISTS folders (
     id TEXT PRIMARY KEY,
@@ -138,12 +140,12 @@ const ID_RE = /^[a-z0-9]{1,64}$/;
 
 type FileRow = {
   id: string; name: string; mime: string; size: number; created_at: string;
-  fav: boolean; deleted_at: string | null; folder: string | null; parts: string | null;
+  fav: boolean; deleted_at: string | null; folder: string | null; parts: string | null; tags: string;
 };
 
 async function listFiles(): Promise<FileRow[]> {
   return (await sql`
-    SELECT id, name, mime, size, created_at, fav, deleted_at, folder, parts FROM file_meta ORDER BY created_at DESC
+    SELECT id, name, mime, size, created_at, fav, deleted_at, folder, parts, tags FROM file_meta ORDER BY created_at DESC
   `) as FileRow[];
 }
 
@@ -165,6 +167,11 @@ function parseParts(raw: string | null): PartInfo[] | null {
     }
     return out;
   } catch { return null; }
+}
+
+function parseTags(raw: string | null | undefined): string[] {
+  try { const a = JSON.parse(raw || '[]'); return Array.isArray(a) ? a.map(String).filter(Boolean).slice(0, 10) : []; }
+  catch { return []; }
 }
 
 type FolderRow = { id: string; name: string; pw_hash: string | null; created_at: string };
@@ -732,6 +739,7 @@ async function renderHome(req: Request, url: URL): Promise<Response> {
     deleted: f.deleted_at ? new Date(f.deleted_at).getTime() : 0,
     folder: f.folder || "",
     chunked: !!parseParts(f.parts),
+    tags: parseTags(f.tags),
   }));
   // 文件夹卡片要显示文件数/大小（含上锁文件夹，只给汇总不给文件明细；回收站不计入）
   const folderData = folders.map((fo) => {
@@ -1120,6 +1128,21 @@ ${THEME_HEAD}
   .star.on { color: #fbbf24; background: rgba(10,18,32,.55); }
   .star:active { transform: scale(1.18); }
   .mini.starbtn.on { color: #d97706; border-color: #fcd34d; background: #fffbeb; }
+  .cat-row { display: flex; gap: 8px; justify-content: space-between; padding: 14px 2px 2px; }
+  .cat-row button { flex: 1; border: 0; background: transparent; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 7px; font-size: 12.5px; color: var(--text-soft); }
+  .cat-row .qi { width: 56px; height: 56px; border-radius: 18px; background: var(--card); border: 1px solid var(--border-soft); box-shadow: 0 5px 16px var(--shadow-card); display: flex; align-items: center; justify-content: center; font-size: 25px; }
+  .cat-row small { color: var(--faint); font-size: 11px; margin-top: -4px; }
+  .tag-chips { display: flex; flex-wrap: wrap; gap: 8px; padding: 2px; }
+  .tag-chip { border: 1px solid var(--border-soft); background: var(--card); color: var(--text-soft); border-radius: 999px; padding: 7px 13px; font-size: 13px; cursor: pointer; box-shadow: 0 3px 10px var(--shadow-card); }
+  .tag-chip b { color: var(--accent-text); font-weight: 600; }
+  .dup-group { background: var(--card); border-radius: 16px; box-shadow: 0 4px 18px var(--shadow-card); padding: 13px 15px; margin-bottom: 12px; }
+  .dup-head { font-size: 13.5px; font-weight: 700; color: var(--text-strong); margin-bottom: 8px; }
+  .dup-head small { color: var(--faint); font-weight: 400; }
+  .dup-row { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px solid var(--border-soft); font-size: 13.5px; }
+  .dup-row input { width: 19px; height: 19px; flex-shrink: 0; }
+  .dup-row .dn { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dup-row .ds { display: block; color: var(--faint); font-size: 12px; margin-top: 2px; }
+  .keep-badge { color: #fff; background: #16a34a; border-radius: 999px; padding: 2px 9px; font-size: 11.5px; flex-shrink: 0; }
   .menu-card { background: var(--card); border-radius: 20px; box-shadow: 0 4px 18px var(--shadow-card); overflow: hidden; margin-bottom: 14px; }
   .menu-row {
     display: flex; align-items: center; gap: 14px; width: 100%;
@@ -1274,6 +1297,14 @@ ${THEME_HEAD}
       <label for="in-file"><span class="qi">📁</span>上传文件</label>
       <button type="button" data-goto="media"><span class="qi">🎞️</span>查看媒体</button>
     </div>
+    <div class="cat-row">
+      <button type="button" data-cat="image"><span class="qi">🖼️</span>图片<small id="cat-image-n">-</small></button>
+      <button type="button" data-cat="video"><span class="qi">🎬</span>视频<small id="cat-video-n">-</small></button>
+      <button type="button" data-cat="audio"><span class="qi">🎵</span>音乐<small id="cat-audio-n">-</small></button>
+      <button type="button" data-cat="doc"><span class="qi">📄</span>文档<small id="cat-doc-n">-</small></button>
+    </div>
+    <div class="sec-title">🏷️ 标签</div>
+    <div id="home-tags" class="tag-chips"></div>
     <div class="sec-title">⭐ 收藏<span class="more" data-goto-fav>查看全部 ›</span></div>
     <div id="home-fav"></div>
   </section>
@@ -1294,7 +1325,7 @@ ${THEME_HEAD}
       <button type="button" class="mini" id="folder-newtext">📝 新建文本文档</button>
       <button type="button" class="mini del" id="folder-delete">删除文件夹</button>
     </div>
-    <div class="toolbar searchbar"><input id="search" type="search" placeholder="🔍 搜索文件名（跨文件夹）…"></div>
+    <div class="toolbar searchbar"><input id="search" type="search" placeholder="🔍 搜索文件名 / 标签（跨文件夹）…"></div>
     <div id="folders-sec">
       <div class="sec-title" style="margin-top:4px">📁 文件夹<span class="more" id="folder-new">＋ 新建文件夹</span></div>
       <div id="folders"></div>
@@ -1315,6 +1346,7 @@ ${THEME_HEAD}
     <div class="menu-card">
       <div class="menu-row"><span class="mi">💾</span><span class="mt">存储空间<small id="menu-storage">-</small></span></div>
       <button type="button" class="menu-row" data-goto="trash"><span class="mi">🗑️</span><span class="mt">回收站<small id="menu-trash">-</small></span><span class="chev">›</span></button>
+      <button type="button" class="menu-row" data-goto="dedupe"><span class="mi">🧹</span><span class="mt">文件去重<small>内容完全相同的文件分组清理，删到回收站</small></span><span class="chev">›</span></button>
       <button type="button" class="menu-row" data-goto="contacts"><span class="mi">📇</span><span class="mt">联系人<small>电话簿备份，导入 .vcf / 手动添加</small></span><span class="chev">›</span></button>
       <button type="button" class="menu-row" data-goto="vault"><span class="mi">🔐</span><span class="mt">密码保管器<small>端到端加密，服务器只存密文</small></span><span class="chev">›</span></button>
     </div>
@@ -1380,6 +1412,23 @@ ${THEME_HEAD}
   <section class="view" id="view-vault">
     <div class="page-title"><button type="button" class="back-btn" data-goto="menu">‹</button>🔐 密码保管器</div>
     <div id="vault-body"><div class="info-card">正在加载…</div></div>
+  </section>
+
+  <!-- 分类 / 标签列表 -->
+  <section class="view" id="view-cat">
+    <div class="page-title"><button type="button" class="back-btn" data-goto="home">‹</button><span id="cat-title">分类</span></div>
+    <div id="cat-list"></div>
+  </section>
+
+  <!-- 文件去重 -->
+  <section class="view" id="view-dedupe">
+    <div class="page-title"><button type="button" class="back-btn" data-goto="menu">‹</button>🧹 文件去重</div>
+    <div class="trash-note">扫描全部文件，大小相同且内容哈希完全一致才算重复。每组默认保留一个（在文件夹里的优先，其次已收藏，其次最早上传），其余默认勾选，删除后进回收站还能恢复。上锁文件夹里的文件不参与扫描；单文件超过 100MB 或本次校验总量超过 500MB 的只列「未校验」，不会误判。</div>
+    <div class="tool-bar">
+      <button type="button" class="tool-btn primary" id="dup-scan">开始扫描</button>
+      <button type="button" class="tool-btn" id="dup-del" style="display:none">删除勾选到回收站</button>
+    </div>
+    <div id="dup-result"><div class="info-card">点「开始扫描」，文件多时稍等一会儿。</div></div>
   </section>
 
   <!-- 回收站 -->
@@ -1561,7 +1610,7 @@ function tileHtml(f) {
     '<span class="sel-check">✓</span>' +
     '<button type="button" class="star' + (f.fav ? ' on' : '') + '" data-fav="' + f.id + '" title="收藏">' + (f.fav ? '★' : '☆') + '</button></div>' +
     '<div class="tile-meta"><div class="tm"><div class="tile-name" title="' + esc(f.name) + '">' + esc(f.name) + '</div>' +
-    '<div class="tile-sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.created) + (keyword ? ' · ' + esc(locName(f)) : '') + '</div></div>' +
+    '<div class="tile-sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.created) + ((keyword || currentView === 'cat') ? ' · ' + esc(locName(f)) : '') + tagStr(f) + '</div></div>' +
     '<button type="button" class="dots" data-menu="' + f.id + '" title="操作">···</button></div></div>';
 }
 function rowHtml(f) {
@@ -1569,11 +1618,12 @@ function rowHtml(f) {
   return '<div class="row' + selCls(f) + '" data-file="' + f.id + '"><span class="sel-check">✓</span>' +
     '<div class="ico"' + (openable ? ' data-open="' + f.id + '" style="cursor:pointer"' : '') + '>' + icon(f) + '</div>' +
     '<div class="meta"' + (openable ? ' data-open="' + f.id + '" style="cursor:pointer"' : '') + '><div class="name" title="' + esc(f.name) + '">' + esc(f.name) + '</div>' +
-    '<div class="sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.created) + (keyword ? ' · ' + esc(locName(f)) : '') + '</div></div>' +
+    '<div class="sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.created) + ((keyword || currentView === 'cat') ? ' · ' + esc(locName(f)) : '') + tagStr(f) + '</div></div>' +
     '<button class="mini starbtn' + (f.fav ? ' on' : '') + '" data-fav="' + f.id + '">' + (f.fav ? '★' : '☆') + '</button>' +
     '<button type="button" class="dots" data-menu="' + f.id + '" title="操作">···</button></div>';
 }
 
+function tagStr(f) { return (f.tags && f.tags.length) ? ' · 🏷️ ' + esc(f.tags.join(' / ')) : ''; }
 function locName(f) { var fo = f.folder && folderById(f.folder); return fo ? '📁 ' + fo.name : '📂 未分类'; }
 function render() {
   renderStats();
@@ -1585,7 +1635,7 @@ function render() {
     if (keyword) {
       // 全局搜索：跨文件夹，上锁文件夹文件不出现
       if (inLockedFolder(f)) return false;
-      return f.name.toLowerCase().indexOf(keyword) >= 0;
+      return f.name.toLowerCase().indexOf(keyword) >= 0 || (f.tags || []).some(function (t) { return t.toLowerCase().indexOf(keyword) >= 0; });
     }
     if (currentFolder === '__uncat__') return !f.folder;
     return f.folder === currentFolder;
@@ -1624,7 +1674,7 @@ function openViewer(id) {
     if (currentView === 'drive') {
       if (keyword) {
         if (inLockedFolder(f)) return false;
-        if (f.name.toLowerCase().indexOf(keyword) < 0) return false;
+        if (f.name.toLowerCase().indexOf(keyword) < 0 && !(f.tags || []).some(function (t) { return t.toLowerCase().indexOf(keyword) >= 0; })) return false;
       } else if (currentFolder === '__uncat__') { if (f.folder) return false; }
       else if (currentFolder) { if (f.folder !== currentFolder) return false; }
       else if (inLockedFolder(f)) return false;
@@ -1716,6 +1766,7 @@ function openActionSheet(f) {
     if (k === 'image' || k === 'video') item('save', '🖼️', '保存到相册');
     item('download', '⬇️', '下载');
     item('rename', '✏️', '重命名');
+    item('tags', '🏷️', '打标签' + ((f.tags && f.tags.length) ? '（' + f.tags.join(' / ') + '）' : ''));
     if (/\.(txt|md)$/i.test(f.name)) item('edit', '📝', '编辑文本');
     item('copy', '📄', '复制到…');
     item('zip', '🗜️', '压缩为 ZIP');
@@ -1761,13 +1812,14 @@ document.getElementById('act-body').addEventListener('click', function (e) {
     alert('名称：' + f.name + '\\n大小：' + fmtSize(f.size) + '\\n类型：' + (f.mime || kind(f)) +
       '\\n上传：' + fmtDate(f.created) + '\\n位置：' + (fo ? fo.name : '根目录') +
       (f.deleted ? '\\n状态：在回收站（' + fmtDate(f.deleted) + ' 删除）' : '') +
-      (f.fav ? '\\n⭐ 已收藏' : ''));
+      (f.fav ? '\\n⭐ 已收藏' : '') + ((f.tags && f.tags.length) ? '\\n🏷️ 标签：' + f.tags.join(' / ') : ''));
   }
   else if (act === 'select') enterSelect(f.id);
   else if (act === 'fav') toggleFav(f);
   else if (act === 'save') saveToPhotos(f);
   else if (act === 'download') downloadFile(f);
   else if (act === 'rename') renameFileFlow(f);
+  else if (act === 'tags') tagsFlow(f);
   else if (act === 'move') openPosSheet('move', null, f);
   else if (act === 'copy') openPosSheet('copy', null, f);
   else if (act === 'locate') locateFile(f);
@@ -2810,6 +2862,126 @@ function uploadViaServer(file, row, folder) {
 }
 
 
+
+// ---------- 标签 / 分类 / 去重（客户端） ----------
+async function tagsFlow(f) {
+  var cur = (f.tags || []).join(', ');
+  var v = prompt('给「' + f.name + '」打标签，多个用逗号分隔（清空=删掉全部标签，最多 10 个）', cur);
+  if (v === null) return;
+  var tags = v.split(/[,，;；]/).map(function (x) { return x.trim(); }).filter(Boolean).slice(0, 10);
+  try {
+    var j = await folderApi('/tags', { fileId: f.id, tags: tags });
+    f.tags = j.tags || [];
+    renderAll();
+    toast(f.tags.length ? '🏷️ 已打标签：' + f.tags.join(' / ') : '标签已清空');
+  } catch (e) { toast(e.message); }
+}
+function isDoc(f) {
+  var ext = (f.name.split('.').pop() || '').toLowerCase();
+  return kind(f) === 'pdf' || ['txt','md','doc','docx','xls','xlsx','csv','ppt','pptx','rtf','odt','epub'].indexOf(ext) >= 0;
+}
+function catMatch(f, cat) {
+  if (cat === 'doc') return isDoc(f);
+  return kind(f) === cat;
+}
+var listMode = '', listValue = '', listTitle = '';
+function openList(mode, value, title) {
+  listMode = mode; listValue = value; listTitle = title;
+  showView('cat');
+  renderListView();
+}
+function renderListView() {
+  var titleEl = document.getElementById('cat-title');
+  var box = document.getElementById('cat-list');
+  if (!titleEl || !box) return;
+  titleEl.textContent = listTitle || '分类';
+  var list = publicFiles().filter(function (f) {
+    if (listMode === 'cat') return catMatch(f, listValue);
+    if (listMode === 'tag') return (f.tags || []).indexOf(listValue) >= 0;
+    if (listMode === 'fav') return !!f.fav;
+    return false;
+  });
+  if (!list.length) {
+    box.innerHTML = '<div class="empty"><div class="big">📂</div>这里还没有文件</div>';
+    return;
+  }
+  var media = list.filter(function (f) { var k = kind(f); return k === 'image' || k === 'video'; });
+  var others = list.filter(function (f) { var k = kind(f); return k !== 'image' && k !== 'video'; });
+  var html = '<div class="month">共 ' + list.length + ' 个<span class="cnt">跨文件夹 · 点文件打开，··· 里可定位/打标签</span></div>';
+  if (media.length) html += '<div class="grid">' + media.map(tileHtml).join('') + '</div>';
+  if (others.length) html += '<div class="rows">' + others.map(rowHtml).join('') + '</div>';
+  box.innerHTML = html;
+}
+document.addEventListener('click', function (e) {
+  var c = e.target.closest('[data-cat]');
+  if (c) {
+    var names = { image: '🖼️ 图片', video: '🎬 视频', audio: '🎵 音乐', doc: '📄 文档' };
+    openList('cat', c.dataset.cat, names[c.dataset.cat] || '分类');
+    return;
+  }
+  var tg = e.target.closest('[data-tag]');
+  if (tg) openList('tag', tg.dataset.tag, '🏷️ ' + tg.dataset.tag);
+});
+var dedupeData = null;
+function dupRowHtml(f, checked, unverified) {
+  return '<label class="dup-row"><input type="checkbox" data-dup="' + f.id + '"' + (checked ? ' checked' : '') + '>' +
+    '<span class="dn">' + esc(f.name) + '<span class="ds">📁 ' + esc(f.folderName) + ' · ' + fmtDate(f.created) +
+    (f.fav ? ' · ⭐' : '') + ((f.tags && f.tags.length) ? ' · 🏷️ ' + esc(f.tags.join(' / ')) : '') + '</span></span>' +
+    (f.keep && !unverified ? '<span class="keep-badge">保留</span>' : '') + '</label>';
+}
+function syncDupDelBtn() {
+  var n = document.querySelectorAll('[data-dup]:checked').length;
+  var btn = document.getElementById('dup-del');
+  btn.style.display = n ? '' : 'none';
+  btn.textContent = '删除勾选的 ' + n + ' 个到回收站';
+}
+async function scanDedupe() {
+  var box = document.getElementById('dup-result');
+  box.innerHTML = '<div class="info-card">正在扫描并计算内容哈希，文件多时稍等…</div>';
+  document.getElementById('dup-del').style.display = 'none';
+  try {
+    var j = await folderApi('/dedupe/scan', {});
+    dedupeData = j;
+    var html = '<div class="info-card">扫描了 ' + j.scanned + ' 个文件' +
+      (j.skippedLocked ? '（上锁文件夹里 ' + j.skippedLocked + ' 个未参与）' : '') +
+      '，确认重复 ' + j.dupCount + ' 个，删掉可省 ' + fmtSize(j.reclaim) + '。</div>';
+    if (!j.groups.length) html += '<div class="empty"><div class="big">✨</div>没有内容完全相同的文件</div>';
+    html += j.groups.map(function (g) {
+      return '<div class="dup-group"><div class="dup-head">' + g.files.length + ' 个相同文件 · 每个 ' + fmtSize(g.size) +
+        ' <small>哈希 ' + esc(g.hash) + '…</small></div>' +
+        g.files.map(function (f) { return dupRowHtml(f, !f.keep, false); }).join('') + '</div>';
+    }).join('');
+    if (j.unverified && j.unverified.length) {
+      html += '<div class="sec-title">⚠️ 未校验（大小相同，内容没比对）</div>' + j.unverified.map(function (g) {
+        return '<div class="dup-group"><div class="dup-head">' + g.files.length + ' 个同大小文件 · 每个 ' + fmtSize(g.size) +
+          ' <small>' + esc(g.reason) + '，默认不勾选，删前自己确认</small></div>' +
+          g.files.map(function (f) { return dupRowHtml(f, false, true); }).join('') + '</div>';
+      }).join('');
+    }
+    box.innerHTML = html;
+    syncDupDelBtn();
+  } catch (e) {
+    box.innerHTML = '<div class="info-card">扫描失败：' + esc(e.message) + '</div>';
+  }
+}
+document.getElementById('dup-scan').addEventListener('click', scanDedupe);
+document.getElementById('dup-result').addEventListener('change', syncDupDelBtn);
+document.getElementById('dup-del').addEventListener('click', async function () {
+  var ids = Array.prototype.map.call(document.querySelectorAll('[data-dup]:checked'), function (x) { return x.dataset.dup; });
+  if (!ids.length) return;
+  if (!confirm('把勾选的 ' + ids.length + ' 个文件移到回收站？之后还能恢复。')) return;
+  var ok = 0;
+  for (var i = 0; i < ids.length; i++) {
+    try {
+      var r = await fetch('/delete/' + ids[i], { method: 'POST' });
+      if (r.ok) { var f = fileById(ids[i]); if (f) f.deleted = Date.now(); ok++; }
+    } catch (err) {}
+  }
+  toast('已移到回收站 ' + ok + ' 个');
+  renderAll();
+  scanDedupe();
+});
+
 // ---------- 主页 / 媒体 / 回收站渲染 ----------
 function miniTile(f) {
   var k = kind(f);
@@ -2828,6 +3000,16 @@ function miniTile(f) {
 }
 function renderHome() {
   var act = publicFiles();
+  ['image','video','audio','doc'].forEach(function (c) {
+    var el = document.getElementById('cat-' + c + '-n');
+    if (el) el.textContent = act.filter(function (f) { return catMatch(f, c); }).length + ' 个';
+  });
+  var tagCount = {};
+  act.forEach(function (f) { (f.tags || []).forEach(function (t) { tagCount[t] = (tagCount[t] || 0) + 1; }); });
+  var tagNames = Object.keys(tagCount).sort(function (a, b) { return tagCount[b] - tagCount[a]; });
+  document.getElementById('home-tags').innerHTML = tagNames.length
+    ? tagNames.map(function (t) { return '<button type="button" class="tag-chip" data-tag="' + esc(t) + '">🏷️ ' + esc(t) + ' <b>' + tagCount[t] + '</b></button>'; }).join('')
+    : '<span style="color:var(--faint);font-size:13px">还没有标签，点文件 ···「打标签」添加</span>';
   var favs = act.filter(function (f) { return f.fav; }).slice(0, 6);
   document.getElementById('home-fav').innerHTML = favs.length
     ? '<div class="recent-grid">' + favs.map(miniTile).join('') + '</div>'
@@ -2878,6 +3060,7 @@ function renderAll() {
   renderHome();
   renderMedia();
   renderTrash();
+  renderListView();
 }
 
 
@@ -3327,10 +3510,10 @@ function bindVaultImport() {
 // ---------- 底部导航 / 页面切换 ----------
 function showView(v) {
   currentView = v;
-  ['home', 'drive', 'media', 'menu', 'trash', 'contacts', 'vault'].forEach(function (x) {
+  ['home', 'drive', 'media', 'menu', 'trash', 'contacts', 'vault', 'cat', 'dedupe'].forEach(function (x) {
     document.getElementById('view-' + x).classList.toggle('on', x === v);
   });
-  var navKey = (v === 'trash' || v === 'contacts' || v === 'vault') ? 'menu' : v;
+  var navKey = (v === 'trash' || v === 'contacts' || v === 'vault' || v === 'dedupe') ? 'menu' : (v === 'cat' ? 'home' : v);
   document.querySelectorAll('.nav-item').forEach(function (n) {
     n.classList.toggle('on', n.dataset.nav === navKey);
   });
@@ -3344,14 +3527,7 @@ document.querySelectorAll('.nav-item').forEach(function (n) {
 document.addEventListener('click', function (e) {
   var go = e.target.closest('[data-goto]');
   if (go) { showView(go.dataset.goto); return; }
-  if (e.target.closest('[data-goto-fav]')) {
-    showView('drive');
-    document.querySelectorAll('.tab').forEach(function (t) {
-      t.classList.toggle('on', t.dataset.f === 'fav');
-    });
-    filter = 'fav';
-    render();
-  }
+  if (e.target.closest('[data-goto-fav]')) openList('fav', '', '⭐ 收藏');
 });
 
 // ---------- 悬浮 + 按钮与上传菜单 ----------
@@ -3872,7 +4048,7 @@ function fileOut(f: FileRow) {
     id: f.id, name: f.name, mime: f.mime, size: Number(f.size),
     created: new Date(f.created_at).getTime(), fav: !!f.fav,
     deleted: f.deleted_at ? new Date(f.deleted_at).getTime() : 0, folder: f.folder || "",
-    chunked: !!parseParts(f.parts),
+    chunked: !!parseParts(f.parts), tags: parseTags(f.tags),
   };
 }
 // 复制一行文件到目标文件夹；分片文件逐片复制成新分片。返回新行与新对象 key（回滚用）
@@ -4308,6 +4484,104 @@ async function handleZipExtract(req: Request): Promise<Response> {
   });
 }
 
+
+// ---------- 标签 / 文件去重 ----------
+async function handleTags(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { fileId?: string; tags?: unknown };
+  const fileId = (body.fileId ?? "").trim();
+  if (!ID_RE.test(fileId)) return Response.json({ error: "文件不存在" }, { status: 404 });
+  if (await fileLockedFor(req, fileId))
+    return Response.json({ error: "这个文件在上锁文件夹里，先解锁再操作" }, { status: 403 });
+  const seen = new Set<string>(); const tags: string[] = [];
+  if (Array.isArray(body.tags)) for (const t of body.tags) {
+    const v = String(t).trim().replace(/\s+/g, " ").slice(0, 20);
+    if (v && !seen.has(v)) { seen.add(v); tags.push(v); }
+    if (tags.length >= 10) break;
+  }
+  const rows = (await sql`UPDATE file_meta SET tags = ${JSON.stringify(tags)} WHERE id = ${fileId} RETURNING id`) as { id: string }[];
+  if (!rows.length) return Response.json({ error: "文件不存在" }, { status: 404 });
+  return Response.json({ ok: true, tags });
+}
+
+// 去重扫描：只比大小相同的文件，逐个流式算 SHA-256（分片文件逐片读）。
+// 单文件 >100MB 或本次已校验总量 >500MB 的同大小文件不算哈希，单独列「未校验」，绝不误判为重复。
+// 上锁文件夹（无论是否已解锁）整组跳过，不暴露文件名；回收站文件不参与。
+const DEDUPE_FILE_CAP = 100 * 1024 * 1024;
+const DEDUPE_TOTAL_CAP = 500 * 1024 * 1024;
+async function hashFileRow(f: FileRow): Promise<string> {
+  const hasher = new Bun.CryptoHasher("sha256");
+  const parts = parseParts(f.parts);
+  const keys = parts ? parts.map((x) => x.key) : [f.id];
+  for (const key of keys) {
+    const stream = s3.file(key).stream();
+    const reader = stream.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) hasher.update(value);
+    }
+  }
+  return hasher.digest("hex");
+}
+async function handleDedupeScan(req: Request): Promise<Response> {
+  const [files, folders] = await Promise.all([listFiles(), listFolders()]);
+  const lockedIds = new Set(folders.filter((fo) => fo.pw_hash).map((fo) => fo.id));
+  const folderName = new Map(folders.map((fo) => [fo.id, fo.name]));
+  const active = files.filter((f) => !f.deleted_at);
+  const skippedLocked = active.filter((f) => f.folder && lockedIds.has(f.folder)).length;
+  const pool = active.filter((f) => !f.folder || !lockedIds.has(f.folder));
+  const bySize = new Map<number, FileRow[]>();
+  for (const f of pool) {
+    const sz = Number(f.size);
+    const arr = bySize.get(sz) || []; arr.push(f); bySize.set(sz, arr);
+  }
+  const candidates = [...bySize.entries()].filter(([, a]) => a.length > 1)
+    .sort((a, b) => a[0] - b[0]);
+  type Out = { id: string; name: string; folder: string; folderName: string; created: number; fav: boolean; tags: string[]; keep: boolean };
+  const toOut = (f: FileRow, keep: boolean): Out => ({
+    id: f.id, name: f.name, folder: f.folder || "",
+    folderName: f.folder ? (folderName.get(f.folder) || "文件夹") : "未分类",
+    created: new Date(f.created_at).getTime(), fav: !!f.fav, tags: parseTags(f.tags), keep,
+  });
+  // 保留规则：在文件夹里的优先 > 已收藏优先 > 上传最早优先
+  const keepOf = (arr: FileRow[]): string => [...arr].sort((a, b) =>
+    (Number(!!b.folder) - Number(!!a.folder)) ||
+    (Number(!!b.fav) - Number(!!a.fav)) ||
+    (new Date(a.created_at).getTime() - new Date(b.created_at).getTime()))[0]!.id;
+  const groups: { size: number; hash: string; files: Out[] }[] = [];
+  const unverified: { size: number; reason: string; files: Out[] }[] = [];
+  let hashedBytes = 0, hashedFiles = 0;
+  for (const [size, arr] of candidates) {
+    if (size > DEDUPE_FILE_CAP || hashedBytes + size * arr.length > DEDUPE_TOTAL_CAP) {
+      const keep = keepOf(arr);
+      unverified.push({ size, reason: size > DEDUPE_FILE_CAP ? "单文件超过 100MB，未算哈希" : "本次校验总量已达 500MB 上限，未算哈希",
+        files: arr.map((f) => toOut(f, f.id === keep)) });
+      continue;
+    }
+    const byHash = new Map<string, FileRow[]>();
+    for (const f of arr) {
+      try {
+        const h = await hashFileRow(f);
+        hashedBytes += size; hashedFiles++;
+        const g = byHash.get(h) || []; g.push(f); byHash.set(h, g);
+      } catch {
+        unverified.push({ size, reason: "读取失败，未校验", files: [toOut(f, false)] });
+      }
+    }
+    for (const [hash, g] of byHash) {
+      if (g.length < 2) continue;
+      const keep = keepOf(g);
+      groups.push({ size, hash: hash.slice(0, 12),
+        files: [...g].sort((a, b) => Number(b.id === keep) - Number(a.id === keep)).map((f) => toOut(f, f.id === keep)) });
+    }
+  }
+  groups.sort((a, b) => b.size - a.size);
+  const dupCount = groups.reduce((n, g) => n + g.files.length - 1, 0);
+  const reclaim = groups.reduce((n, g) => n + g.size * (g.files.length - 1), 0);
+  return Response.json({ ok: true, scanned: pool.length, skippedLocked, hashedFiles,
+    groups, unverified, dupCount, reclaim });
+}
+
 // ---------- 联系人备份 ----------
 type ContactRow = {
   id: string; name: string; phones: string; emails: string; org: string; note: string;
@@ -4603,6 +4877,8 @@ Bun.serve({
       if (req.method === "POST" && path === "/text/save") return await handleTextSave(req);
       if (req.method === "POST" && path === "/zip/create") return await handleZipCreate(req);
       if (req.method === "POST" && path === "/zip/extract") return await handleZipExtract(req);
+      if (req.method === "POST" && path === "/tags") return await handleTags(req);
+      if (req.method === "POST" && path === "/dedupe/scan") return await handleDedupeScan(req);
       if (req.method === "GET" && path === "/contacts/list") return await handleContactsList();
       if (req.method === "POST" && path === "/contacts/save") return await handleContactSave(req);
       if (req.method === "POST" && path === "/contacts/delete") return await handleContactDelete(req);
