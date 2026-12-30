@@ -824,6 +824,8 @@ ${THEME_HEAD}
   .up-row.err .up-pct { color: #dc2626; }
   .up-row.err .up-fill { background: #dc2626; }
   .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 6px; }
+  .searchbar { margin-bottom: 14px; }
+  .searchbar #search { flex: 1; width: 100%; }
   .tab {
     border: 1px solid var(--border); background: var(--card-soft);
     border-radius: 999px; padding: 8px 18px; font-size: 13.5px; cursor: pointer; color: var(--text-soft);
@@ -1285,19 +1287,12 @@ ${THEME_HEAD}
       <button type="button" class="mini" id="folder-new2">＋ 新建文件夹</button>
       <button type="button" class="mini del" id="folder-delete">删除文件夹</button>
     </div>
+    <div class="toolbar searchbar"><input id="search" type="search" placeholder="🔍 搜索文件名（跨文件夹）…"></div>
     <div id="folders-sec">
       <div class="sec-title" style="margin-top:4px">📁 文件夹<span class="more" id="folder-new">＋ 新建文件夹</span></div>
       <div id="folders"></div>
     </div>
     <div id="drop" style="display:none"></div>
-    <div class="toolbar">
-      <button class="tab on" data-f="all">全部</button>
-      <button class="tab" data-f="fav">⭐ 收藏</button>
-      <button class="tab" data-f="image">图片</button>
-      <button class="tab" data-f="video">视频</button>
-      <button class="tab" data-f="file">文件</button>
-      <input id="search" type="search" placeholder="搜索文件名…">
-    </div>
     <div id="list"></div>
   </section>
 
@@ -1552,7 +1547,7 @@ function tileHtml(f) {
     '<span class="sel-check">✓</span>' +
     '<button type="button" class="star' + (f.fav ? ' on' : '') + '" data-fav="' + f.id + '" title="收藏">' + (f.fav ? '★' : '☆') + '</button></div>' +
     '<div class="tile-meta"><div class="tm"><div class="tile-name" title="' + esc(f.name) + '">' + esc(f.name) + '</div>' +
-    '<div class="tile-sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.created) + '</div></div>' +
+    '<div class="tile-sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.created) + (keyword ? ' · ' + esc(locName(f)) : '') + '</div></div>' +
     '<button type="button" class="dots" data-menu="' + f.id + '" title="操作">···</button></div></div>';
 }
 function rowHtml(f) {
@@ -1560,60 +1555,42 @@ function rowHtml(f) {
   return '<div class="row' + selCls(f) + '" data-file="' + f.id + '"><span class="sel-check">✓</span>' +
     '<div class="ico"' + (openable ? ' data-open="' + f.id + '" style="cursor:pointer"' : '') + '>' + icon(f) + '</div>' +
     '<div class="meta"' + (openable ? ' data-open="' + f.id + '" style="cursor:pointer"' : '') + '><div class="name" title="' + esc(f.name) + '">' + esc(f.name) + '</div>' +
-    '<div class="sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.created) + '</div></div>' +
+    '<div class="sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.created) + (keyword ? ' · ' + esc(locName(f)) : '') + '</div></div>' +
     '<button class="mini starbtn' + (f.fav ? ' on' : '') + '" data-fav="' + f.id + '">' + (f.fav ? '★' : '☆') + '</button>' +
     '<button type="button" class="dots" data-menu="' + f.id + '" title="操作">···</button></div>';
 }
 
+function locName(f) { var fo = f.folder && folderById(f.folder); return fo ? '📁 ' + fo.name : '📂 未分类'; }
 function render() {
   renderStats();
   renderFolders();
-  var list = activeFiles().filter(function (f) {
-    // 文件夹内只看该文件夹；全部视图不显示上锁文件夹文件（搜索也搜不到）
-    if (currentFolder) { if (f.folder !== currentFolder) return false; }
-    else if (inLockedFolder(f)) return false;
-    var k = kind(f);
-    if (filter === 'fav' && !f.fav) return false;
-    if (filter === 'image' && k !== 'image') return false;
-    if (filter === 'video' && k !== 'video') return false;
-    if (filter === 'file' && (k === 'image' || k === 'video')) return false;
-    if (keyword && f.name.toLowerCase().indexOf(keyword) < 0) return false;
-    return true;
-  });
   var box = document.getElementById('list');
+  // 根目录无搜索：只看文件夹（含「未分类」），不平铺全部文件
+  if (!currentFolder && !keyword) { box.innerHTML = ''; return; }
+  var list = activeFiles().filter(function (f) {
+    if (keyword) {
+      // 全局搜索：跨文件夹，上锁文件夹文件不出现
+      if (inLockedFolder(f)) return false;
+      return f.name.toLowerCase().indexOf(keyword) >= 0;
+    }
+    if (currentFolder === '__uncat__') return !f.folder;
+    return f.folder === currentFolder;
+  });
   if (!list.length) {
-    box.innerHTML = '<div class="empty"><div class="big">☁️</div>' +
-      (activeFiles().length ? (filter === 'fav' ? '还没有收藏，点文件上的 ☆ 就能收藏' : '没有符合条件的文件') : '云盘还是空的，点右下角 + 上传第一批照片试试') + '</div>';
+    box.innerHTML = '<div class="empty"><div class="big">' + (keyword ? '🔍' : '📂') + '</div>' +
+      (keyword ? '没有搜到「' + esc(keyword) + '」，换个关键词试试' : '这个文件夹还是空的，点右下角 + 上传，或把文件剪切/复制过来') + '</div>';
     return;
   }
-  // 按月份分组（FILES 已按时间倒序）
-  var groups = [];
-  var cur = null;
-  list.forEach(function (f) {
-    var d = new Date(f.created);
-    var key = d.getFullYear() + '年' + (d.getMonth() + 1) + '月';
-    if (!cur || cur.key !== key) { cur = { key: key, items: [] }; groups.push(cur); }
-    cur.items.push(f);
-  });
-  var html = '';
-  groups.forEach(function (g) {
-    html += '<div class="month">' + g.key + '<span class="cnt">' + g.items.length + ' 个</span></div>';
-    var media = g.items.filter(function (f) { var k = kind(f); return k === 'image' || k === 'video'; });
-    var others = g.items.filter(function (f) { var k = kind(f); return k !== 'image' && k !== 'video'; });
-    if (media.length) html += '<div class="grid">' + media.map(tileHtml).join('') + '</div>';
-    if (others.length) html += '<div class="rows">' + others.map(rowHtml).join('') + '</div>';
-  });
+  var html = keyword
+    ? '<div class="month">搜索结果<span class="cnt">' + list.length + ' 个 · 点文件打开，··· 里可定位/复制/剪切</span></div>'
+    : '';
+  var media = list.filter(function (f) { var k = kind(f); return k === 'image' || k === 'video'; });
+  var others = list.filter(function (f) { var k = kind(f); return k !== 'image' && k !== 'video'; });
+  if (media.length) html += '<div class="grid">' + media.map(tileHtml).join('') + '</div>';
+  if (others.length) html += '<div class="rows">' + others.map(rowHtml).join('') + '</div>';
   box.innerHTML = html;
 }
 
-document.querySelectorAll('.tab').forEach(function (t) {
-  t.addEventListener('click', function () {
-    document.querySelectorAll('.tab').forEach(function (x) { x.classList.remove('on'); });
-    t.classList.add('on');
-    filter = t.dataset.f;
-    render();
-  });
-});
 document.getElementById('search').addEventListener('input', function (e) {
   keyword = e.target.value.trim().toLowerCase();
   render();
@@ -1631,13 +1608,12 @@ function openViewer(id) {
     if (currentView === 'media') return (k === 'image' || k === 'video') && !inLockedFolder(f);
     if (currentView === 'home' && inLockedFolder(f)) return false;
     if (currentView === 'drive') {
-      if (currentFolder) { if (f.folder !== currentFolder) return false; }
+      if (keyword) {
+        if (inLockedFolder(f)) return false;
+        if (f.name.toLowerCase().indexOf(keyword) < 0) return false;
+      } else if (currentFolder === '__uncat__') { if (f.folder) return false; }
+      else if (currentFolder) { if (f.folder !== currentFolder) return false; }
       else if (inLockedFolder(f)) return false;
-      if (filter === 'fav' && !f.fav) return false;
-      if (filter === 'image' && k !== 'image') return false;
-      if (filter === 'video' && k !== 'video') return false;
-      if (filter === 'file') return false;
-      if (keyword && f.name.toLowerCase().indexOf(keyword) < 0) return false;
     }
     return true;
   });
@@ -1726,7 +1702,9 @@ function openActionSheet(f) {
     if (k === 'image' || k === 'video') item('save', '🖼️', '保存到相册');
     item('download', '⬇️', '下载');
     item('rename', '✏️', '重命名');
-    item('move', '↔️', '移动');
+    item('copy', '📄', '复制到…');
+    item('move', '✂️', '剪切（移动）到…');
+    item('locate', '📍', '定位到所在文件夹');
     item('delete', '🗑️', '移至回收站', true);
   }
   document.getElementById('act-body').innerHTML =
@@ -1773,11 +1751,21 @@ document.getElementById('act-body').addEventListener('click', function (e) {
   else if (act === 'download') downloadFile(f);
   else if (act === 'rename') renameFileFlow(f);
   else if (act === 'move') openPosSheet('move', null, f);
+  else if (act === 'copy') openPosSheet('copy', null, f);
+  else if (act === 'locate') locateFile(f);
   else if (act === 'delete') deleteFile(f, false);
   else if (act === 'restore') restoreFile(f);
   else if (act === 'purge') purgeFile(f, false);
 });
 
+function locateFile(f) {
+  keyword = '';
+  var si = document.getElementById('search'); if (si) si.value = '';
+  currentFolder = f.folder || '__uncat__';
+  showView('drive');
+  renderAll();
+  toast('已定位到「' + (f.folder && folderById(f.folder) ? folderById(f.folder).name : '未分类') + '」');
+}
 // ---------- 多选模式（长按进入，像苹果相册） ----------
 function selectedFiles() { return FILES.filter(function (f) { return selected[f.id]; }); }
 function enterSelect(id) {
@@ -1814,7 +1802,7 @@ function updateBatchBar() {
   var inTrash = list.length && list.every(function (f) { return f.deleted; });
   var ops = inTrash
     ? [['restore', '恢复'], ['download', '下载'], ['purge', '彻底删除', 1]]
-    : [['download', '下载'], ['move', '移动'], ['fav', '收藏'], ['delete', '删除', 1]];
+    : [['download', '下载'], ['copy', '复制'], ['move', '剪切'], ['fav', '收藏'], ['delete', '删除', 1]];
   document.getElementById('batch-ops').innerHTML = ops.map(function (o) {
     return '<button type="button" class="' + (o[2] ? 'danger' : '') + '" data-batch="' + o[0] + '">' + o[1] + '</button>';
   }).join('');
@@ -1841,6 +1829,8 @@ document.getElementById('batch-ops').addEventListener('click', async function (e
     exitSelect();
   } else if (act === 'move') {
     openPosSheet('move', null, null, list);
+  } else if (act === 'copy') {
+    openPosSheet('copy', null, null, list);
   } else if (act === 'fav') {
     var todo = list.filter(function (f) { return !f.fav; });
     for (var i = 0; i < todo.length; i++) {
@@ -2163,21 +2153,31 @@ function renderFolders() {
   var sec = document.getElementById('folders-sec');
   if (currentFolder) {
     var cur = folderById(currentFolder);
+    var isUncat = currentFolder === '__uncat__';
     bar.style.display = 'flex';
     sec.style.display = 'none';
     document.getElementById('folder-bar-name').textContent =
-      (cur && cur.locked ? '🔒 ' : '📁 ') + (cur ? cur.name : '文件夹');
+      isUncat ? '📂 未分类' : (cur && cur.locked ? '🔒 ' : '📁 ') + (cur ? cur.name : '文件夹');
     document.getElementById('folder-lock').textContent = cur && cur.locked ? '🔒 改/取消密码' : '🔒 设置密码';
+    ['folder-rename','folder-lock','folder-delete'].forEach(function (id) {
+      document.getElementById(id).style.display = isUncat ? 'none' : '';
+    });
   } else {
     bar.style.display = 'none';
     sec.style.display = '';
   }
   var box = document.getElementById('folders');
-  if (!FOLDERS.length) {
+  var uncat = activeFiles().filter(function (f) { return !f.folder; });
+  var uncatCard = uncat.length
+    ? '<div class="folder-card" data-folder-open="__uncat__"><div class="fico">📂</div>' +
+      '<div class="fname">未分类</div><div class="fsub">' + uncat.length + ' 个文件 · ' +
+      fmtSize(uncat.reduce(function (t, f) { return t + f.size; }, 0)) + ' · 没放进文件夹的</div></div>'
+    : '';
+  if (!FOLDERS.length && !uncat.length) {
     box.innerHTML = '<div class="folder-empty">还没有文件夹，点右上「新建文件夹」把照片视频分门别类放；文件夹还能设置密码锁住。</div>';
     return;
   }
-  box.innerHTML = '<div class="folder-grid">' + FOLDERS.map(function (fo) {
+  box.innerHTML = '<div class="folder-grid">' + uncatCard + FOLDERS.map(function (fo) {
     var st = folderStats(fo);
     return '<div class="folder-card" data-folder-open="' + fo.id + '">' +
       '<button type="button" class="fmore" data-folder-menu="' + fo.id + '" title="文件夹操作">⋯</button>' +
@@ -2210,6 +2210,22 @@ async function createFolderFlow() {
     return fo;
   } catch (e) { toast(e.message); return null; }
 }
+async function copyFolderFlow(fo) {
+  if (fo.locked && !fo.unlocked) { toast('这个文件夹已上锁，先解锁再复制'); return; }
+  var name = prompt('复制文件夹「' + fo.name + '」为', fo.name + ' 副本');
+  if (name === null) return;
+  name = name.trim();
+  if (!name) { toast('文件夹名称不能为空'); return; }
+  toast('正在复制文件夹，文件多时稍等…');
+  try {
+    var j = await folderApi('/folder/copy', { id: fo.id, name: name });
+    FOLDERS.push({ id: j.folder.id, name: j.folder.name, locked: false, unlocked: false, count: 0, size: 0 });
+    (j.files || []).forEach(function (nf) { FILES.push(nf); });
+    FILES.sort(function (a, b) { return b.created - a.created; });
+    renderAll();
+    toast('已复制为「' + j.folder.name + '」（' + (j.files || []).length + ' 个文件）');
+  } catch (e) { toast(e.message); }
+}
 async function renameFolderFlow(fo) {
   var name = prompt('重命名文件夹', fo.name);
   if (name === null) return;
@@ -2227,14 +2243,14 @@ async function deleteFolderFlow(fo) {
     toast('这个文件夹已上锁，先解锁再删除');
     return;
   }
-  if (!confirm('删除文件夹「' + fo.name + '」？里面的文件不会删，会移回根目录（全部）。')) return;
+  if (!confirm('删除文件夹「' + fo.name + '」？里面的文件不会删，会移到「未分类」。')) return;
   try {
     await folderApi('/folder/delete', { id: fo.id });
     FILES.forEach(function (f) { if (f.folder === fo.id) f.folder = ''; });
     FOLDERS = FOLDERS.filter(function (x) { return x.id !== fo.id; });
     if (currentFolder === fo.id) currentFolder = '';
     renderAll();
-    toast('文件夹已删除，文件已移回根目录');
+    toast('文件夹已删除，文件已移到未分类');
   } catch (e) { toast(e.message); }
 }
 async function folderPasswordFlow(fo) {
@@ -2302,16 +2318,21 @@ document.addEventListener('click', function (e) {
     e.stopPropagation();
     var fo = folderById(menu.dataset.folderMenu);
     if (!fo) return;
-    var act = prompt('文件夹「' + fo.name + '」操作：输入数字\\n1 打开\\n2 重命名\\n3 ' +
-      (fo.locked ? '改/取消密码' : '设置密码锁') + '\\n4 删除文件夹（文件移回根目录）', '1');
+    var act = prompt('文件夹「' + fo.name + '」操作：输入数字\\n1 打开\\n2 重命名\\n3 新建文件夹\\n4 复制文件夹\\n5 ' +
+      (fo.locked ? '改/取消密码' : '设置密码锁') + '\\n6 删除文件夹（文件移到未分类）', '1');
     if (act === '1') openFolder(fo);
     else if (act === '2') renameFolderFlow(fo);
-    else if (act === '3') folderPasswordFlow(fo);
-    else if (act === '4') deleteFolderFlow(fo);
+    else if (act === '3') createFolderFlow();
+    else if (act === '4') copyFolderFlow(fo);
+    else if (act === '5') folderPasswordFlow(fo);
+    else if (act === '6') deleteFolderFlow(fo);
     return;
   }
   var card = e.target.closest('[data-folder-open]');
   if (card) {
+    if (card.dataset.folderOpen === '__uncat__') {
+      currentFolder = '__uncat__'; showView('drive'); renderAll(); return;
+    }
     var fo2 = folderById(card.dataset.folderOpen);
     if (fo2) openFolder(fo2);
   }
@@ -2324,7 +2345,7 @@ var posMoveFile = null;
 var posMoveFiles = null;
 var posSel = ''; // ''=根目录
 function renderPosList() {
-  var items = [{ id: '', name: '根目录（全部）', sub: '不放进任何文件夹', ico: '☁️' }]
+  var items = [{ id: '', name: '未分类', sub: '不放进任何文件夹', ico: '📂' }]
     .concat(FOLDERS.map(function (fo) {
       var st = folderStats(fo);
       return {
@@ -2344,12 +2365,13 @@ function openPosSheet(mode, files, moveFile, moveFiles) {
   posFiles = files || [];
   posMoveFile = moveFile || null;
   posMoveFiles = moveFiles || null;
-  posSel = mode === 'move' ? ((moveFile && moveFile.folder) || '') : (currentFolder || '');
-  document.getElementById('pos-title').textContent = mode === 'move' ? '移动到…' : '选择存储位置';
-  document.getElementById('pos-sub').textContent = mode === 'move'
-    ? (posMoveFiles ? '把选中的 ' + posMoveFiles.length + ' 个文件移到选中的位置' : '把「' + moveFile.name + '」移到选中的位置')
+  posSel = (mode === 'move' || mode === 'copy') ? ((moveFile && moveFile.folder) || '') : (currentFolder === '__uncat__' ? '' : (currentFolder || ''));
+  document.getElementById('pos-title').textContent = mode === 'move' ? '剪切（移动）到…' : mode === 'copy' ? '复制到…' : '选择存储位置';
+  document.getElementById('pos-sub').textContent = (mode === 'move' || mode === 'copy')
+    ? (posMoveFiles ? '把选中的 ' + posMoveFiles.length + ' 个文件' + (mode === 'copy' ? '复制' : '剪切') + '到选中的位置'
+                    : '把「' + moveFile.name + '」' + (mode === 'copy' ? '复制' : '剪切') + '到选中的位置')
     : '已选择 ' + posFiles.length + ' 个文件，选好位置点「上传」开始传';
-  document.getElementById('pos-ok').textContent = mode === 'move' ? '移动到这里' : '上传';
+  document.getElementById('pos-ok').textContent = mode === 'move' ? '剪切到这里' : mode === 'copy' ? '复制到这里' : '上传';
   renderPosList();
   document.getElementById('pos-mask').classList.add('open');
   document.getElementById('pos-sheet').classList.add('open');
@@ -2401,7 +2423,23 @@ document.getElementById('pos-ok').addEventListener('click', async function () {
     if (selectMode) exitSelect();
     renderAll();
     var fo = dest && folderById(dest);
-    toast('已移动 ' + moved + ' 个文件' + (fo ? '到「' + fo.name + '」' : '到根目录'));
+    toast('已剪切 ' + moved + ' 个文件' + (fo ? '到「' + fo.name + '」' : '到未分类'));
+  } else if (posMode === 'copy' && (posMoveFile || posMoveFiles)) {
+    var clist = posMoveFiles || [posMoveFile], cdest = posSel, copied = 0;
+    toast('正在复制，大文件稍等…');
+    for (var ci = 0; ci < clist.length; ci++) {
+      try {
+        var cj = await folderApi('/copy', { fileId: clist[ci].id, folder: cdest });
+        if (cj.file) FILES.push(cj.file);
+        copied++;
+      } catch (e) { toast(e.message); break; }
+    }
+    FILES.sort(function (a, b) { return b.created - a.created; });
+    closePosSheet();
+    if (selectMode) exitSelect();
+    renderAll();
+    var cfo = cdest && folderById(cdest);
+    if (copied) toast('已复制 ' + copied + ' 个文件' + (cfo ? '到「' + cfo.name + '」' : '到未分类'));
   }
 });
 document.addEventListener('click', function (e) {
@@ -2449,7 +2487,7 @@ function enqueue(fileList) {
 }
 function startUpload(files, targetFolder) {
   var fo = targetFolder && folderById(targetFolder);
-  toast('开始上传 ' + files.length + ' 个文件' + (fo ? '到「' + fo.name + '」' : '到根目录'));
+  toast('开始上传 ' + files.length + ' 个文件' + (fo ? '到「' + fo.name + '」' : '到未分类'));
   var box = document.getElementById('uploads');
   box.style.display = 'block';
   files.forEach(function (file) {
@@ -2722,6 +2760,7 @@ function renderAll() {
   renderMedia();
   renderTrash();
 }
+
 
 
 // ---------- 联系人备份 ----------
@@ -3230,7 +3269,7 @@ renderAll();
     var fo = sessionStorage.getItem('drive-folder');
     sessionStorage.removeItem('drive-view');
     sessionStorage.removeItem('drive-folder');
-    if (fo && folderById(fo)) { currentFolder = fo; renderAll(); }
+    if (fo === '__uncat__' || (fo && folderById(fo))) { currentFolder = fo; renderAll(); }
     if (v && v !== 'home') showView(v);
   } catch (e) {}
 })();
@@ -3688,6 +3727,119 @@ async function handleMove(req: Request): Promise<Response> {
 }
 
 
+// ---------- 复制（文件 / 文件夹）：真复制桶对象，失败回滚不假成功 ----------
+async function copyObject(srcKey: string, dstKey: string, size: number): Promise<void> {
+  const getUrl = s3.presign(srcKey, { method: "GET", expiresIn: 3600 });
+  const putUrl = s3.presign(dstKey, { method: "PUT", expiresIn: 3600 });
+  const got = await fetch(getUrl);
+  if (!got.ok || !got.body) throw new Error("读取原文件失败（" + got.status + "）");
+  const put = await fetch(putUrl, {
+    method: "PUT",
+    body: got.body,
+    headers: size > 0 ? { "content-length": String(size) } : undefined,
+    // @ts-ignore 流式请求体需要 duplex
+    duplex: "half",
+  });
+  if (!put.ok) throw new Error("写入副本失败（" + put.status + "）");
+  if (!(await s3.file(dstKey).exists())) throw new Error("副本保存失败，请重试");
+}
+function copyName(name: string): string {
+  const dot = name.lastIndexOf(".");
+  if (dot > 0) return name.slice(0, dot) + " 副本" + name.slice(dot);
+  return name + " 副本";
+}
+function fileOut(f: FileRow) {
+  return {
+    id: f.id, name: f.name, mime: f.mime, size: Number(f.size),
+    created: new Date(f.created_at).getTime(), fav: !!f.fav,
+    deleted: f.deleted_at ? new Date(f.deleted_at).getTime() : 0, folder: f.folder || "",
+    chunked: !!parseParts(f.parts),
+  };
+}
+// 复制一行文件到目标文件夹；分片文件逐片复制成新分片。返回新行与新对象 key（回滚用）
+async function copyFileRow(src: FileRow, destFolder: string | null, name: string): Promise<{ row: FileRow; keys: string[] }> {
+  const newFileId = newId();
+  const keys: string[] = [];
+  try {
+    const parts = parseParts(src.parts);
+    let partsJson: string | null = null;
+    if (parts) {
+      const newParts: PartInfo[] = [];
+      for (const part of parts) {
+        const nk = "chunk" + newId();
+        await copyObject(part.key, nk, part.size);
+        keys.push(nk);
+        newParts.push({ key: nk, size: part.size });
+      }
+      partsJson = JSON.stringify(newParts);
+    } else {
+      await copyObject(src.id, newFileId, Number(src.size));
+      keys.push(newFileId);
+    }
+    const rows = (await sql`
+      INSERT INTO file_meta (id, name, mime, size, folder, parts)
+      VALUES (${newFileId}, ${name.slice(0, 255)}, ${src.mime}, ${Number(src.size)}, ${destFolder}, ${partsJson})
+      RETURNING id, name, mime, size, created_at, fav, deleted_at, folder, parts
+    `) as FileRow[];
+    return { row: rows[0]!, keys };
+  } catch (e) {
+    for (const k of keys) { try { await s3.delete(k); } catch {} }
+    throw e;
+  }
+}
+async function handleCopy(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { fileId?: string; folder?: string };
+  const fileId = (body.fileId ?? "").trim();
+  if (!ID_RE.test(fileId)) return Response.json({ error: "文件不存在" }, { status: 404 });
+  if (await fileLockedFor(req, fileId))
+    return Response.json({ error: "这个文件在上锁文件夹里，先解锁再操作" }, { status: 403 });
+  const target = await resolveTargetFolder(req, body.folder);
+  if ("error" in target) return Response.json({ error: target.error }, { status: target.status });
+  const rows = (await sql`
+    SELECT id, name, mime, size, created_at, fav, deleted_at, folder, parts FROM file_meta WHERE id = ${fileId}
+  `) as FileRow[];
+  if (!rows.length || rows[0]!.deleted_at) return Response.json({ error: "文件不存在" }, { status: 404 });
+  const src = rows[0]!;
+  const name = (src.folder || null) === target.folder ? copyName(src.name) : src.name;
+  try {
+    const { row } = await copyFileRow(src, target.folder, name);
+    return Response.json({ ok: true, file: fileOut(row) });
+  } catch (e) {
+    return Response.json({ error: "复制失败：" + (e instanceof Error ? e.message : "稍后再试") }, { status: 500 });
+  }
+}
+async function handleFolderCopy(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { id?: string; name?: string };
+  const folder = await getFolder((body.id ?? "").trim());
+  if (!folder) return Response.json({ error: "文件夹不存在" }, { status: 404 });
+  if (folder.pw_hash && !unlockedIds(req, [folder]).has(folder.id))
+    return Response.json({ error: "这个文件夹已上锁，先解锁再复制" }, { status: 403 });
+  const name = ((body.name ?? "").trim() || folder.name + " 副本").slice(0, 60);
+  const srcFiles = (await sql`
+    SELECT id, name, mime, size, created_at, fav, deleted_at, folder, parts FROM file_meta
+    WHERE folder = ${folder.id} AND deleted_at IS NULL ORDER BY created_at ASC
+  `) as FileRow[];
+  const newFolderId = newId();
+  await sql`INSERT INTO folders (id, name) VALUES (${newFolderId}, ${name})`;
+  const done: { row: FileRow; keys: string[] }[] = [];
+  try {
+    for (const src of srcFiles) done.push(await copyFileRow(src, newFolderId, src.name));
+  } catch (e) {
+    // 全部回滚：删已复制文件记录与对象，再删新文件夹
+    for (const d of done) {
+      await sql`DELETE FROM file_meta WHERE id = ${d.row.id}`;
+      for (const k of d.keys) { try { await s3.delete(k); } catch {} }
+    }
+    await sql`DELETE FROM folders WHERE id = ${newFolderId}`;
+    return Response.json({ error: "复制文件夹失败，已回滚：" + (e instanceof Error ? e.message : "稍后再试") }, { status: 500 });
+  }
+  return Response.json({
+    ok: true,
+    folder: { id: newFolderId, name },
+    files: done.map((d) => fileOut(d.row)),
+  });
+}
+
 // ---------- 联系人备份 ----------
 type ContactRow = {
   id: string; name: string; phones: string; emails: string; org: string; note: string;
@@ -3975,6 +4127,8 @@ Bun.serve({
       if (req.method === "POST" && path === "/folder/password") return await handleFolderPassword(req);
       if (req.method === "POST" && path === "/folder/unlock") return await handleFolderUnlock(req);
       if (req.method === "POST" && path === "/move") return await handleMove(req);
+      if (req.method === "POST" && path === "/copy") return await handleCopy(req);
+      if (req.method === "POST" && path === "/folder/copy") return await handleFolderCopy(req);
       if (req.method === "POST" && path === "/rename") return await handleRename(req);
       if (req.method === "GET" && path === "/contacts/list") return await handleContactsList();
       if (req.method === "POST" && path === "/contacts/save") return await handleContactSave(req);
