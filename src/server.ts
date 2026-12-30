@@ -1385,6 +1385,26 @@ ${THEME_HEAD}
       <div class="menu-row fold-head"><span class="mi">🧰</span><span class="mt">空间工具<small>大文件排行 · 空文件夹清理（上锁文件夹不参与）</small></span><span class="fold-chev">▾</span></div>
       <div id="menu-tools" class="menu-sub" style="padding-left:18px"></div>
     </div>
+    <div class="menu-card" data-fold="menu-backup" data-fold-default="closed">
+      <div class="menu-row fold-head"><span class="mi">🛟</span><span class="mt">备份与恢复<small>导出加密备份包 · 预览后恢复（不含文件本体）</small></span><span class="fold-chev">▾</span></div>
+      <div class="menu-sub">
+        <div class="menu-note">备份包含文件清单、文件夹结构、标签收藏、联系人 .vcf 和密码保管器密文，不含大文件本体和任何明文密码。包本身用你设的备份密码加密，下载后请存到坚果云或电脑，不要只留在云盘里。备份密码忘了包就打不开，也不要和登录密码、保管器主密码相同。</div>
+        <div class="ep-title">导出加密备份包</div>
+        <input id="bk-login-pw" type="password" placeholder="云盘登录密码（确认是你本人）" autocomplete="current-password">
+        <input id="bk-pw1" type="password" placeholder="设置备份密码（至少 8 位）" autocomplete="new-password">
+        <input id="bk-pw2" type="password" placeholder="再输入一次备份密码" autocomplete="new-password">
+        <div class="item-acts"><button type="button" class="tool-btn primary" id="bk-export">导出加密备份包</button></div>
+        <div class="ep-title" style="margin-top:16px">恢复备份</div>
+        <label class="tool-btn" for="in-backup">选择备份文件 .json</label>
+        <input id="in-backup" class="hidden-file" type="file" accept=".json,application/json">
+        <div id="bk-file-name" class="menu-note"></div>
+        <input id="bk-restore-pw" type="password" placeholder="备份密码" autocomplete="current-password">
+        <div class="item-acts"><button type="button" class="tool-btn" id="bk-preview">解密并预览</button></div>
+        <div id="bk-preview-box"></div>
+        <input id="bk-restore-login-pw" type="password" placeholder="云盘登录密码（确认写入）" autocomplete="current-password" style="display:none">
+        <div class="item-acts"><button type="button" class="tool-btn primary" id="bk-restore" style="display:none">确认恢复写入</button></div>
+      </div>
+    </div>
     <div class="menu-card" data-fold="menu-theme" data-fold-default="closed">
       <div class="menu-row fold-head"><span class="mi">🎨</span><span class="mt">主题风格<small>点选即切换，自动记住</small></span><span class="fold-chev">▾</span></div>
       <div class="theme-list">
@@ -3719,6 +3739,100 @@ function bindVaultImport() {
   });
 }
 
+
+// ---------- 备份与恢复（浏览器端加密，服务器不见备份密码） ----------
+var bkPayload = null; // 解密后的备份内容，只在内存，预览后确认才写入
+async function bkPost(path, body) {
+  var r = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  var j = await r.json().catch(function () { return {}; });
+  if (!r.ok) throw new Error(j.error || '操作失败，稍后再试');
+  return j;
+}
+document.getElementById('bk-export').addEventListener('click', async function () {
+  var loginPw = document.getElementById('bk-login-pw').value;
+  var pw1 = document.getElementById('bk-pw1').value;
+  var pw2 = document.getElementById('bk-pw2').value;
+  if (!loginPw) { toast('先输入云盘登录密码确认'); return; }
+  if (pw1.length < 8) { toast('备份密码至少 8 位'); return; }
+  if (pw1 !== pw2) { toast('两次备份密码不一致'); return; }
+  if (pw1 === loginPw) { toast('备份密码不要和登录密码相同'); return; }
+  try {
+    toast('正在生成备份包…');
+    var payload = await bkPost('/backup/export', { password: loginPw });
+    var salt = b64(crypto.getRandomValues(new Uint8Array(16)));
+    var key = await vaultDerive(pw1, salt, VAULT_ITER);
+    var enc = await vaultEncrypt(key, payload);
+    var envelope = { app: 'prisma-drive-backup', version: 1, exportedAt: payload.exportedAt,
+      kdf: { salt: salt, iterations: VAULT_ITER }, iv: enc.iv, ct: enc.ct };
+    var blob = new Blob([JSON.stringify(envelope, null, 2)], { type: 'application/json' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'drive-backup-' + new Date().toISOString().slice(0, 10) + '.json';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 5000);
+    document.getElementById('bk-login-pw').value = '';
+    document.getElementById('bk-pw1').value = '';
+    document.getElementById('bk-pw2').value = '';
+    toast('备份包已导出，存到坚果云或电脑，并记牢备份密码');
+  } catch (e) { toast(e.message || '导出失败'); }
+});
+document.getElementById('in-backup').addEventListener('change', function (e) {
+  var f = e.target.files && e.target.files[0];
+  document.getElementById('bk-file-name').textContent = f ? ('已选：' + f.name) : '';
+  bkPayload = null;
+  document.getElementById('bk-preview-box').innerHTML = '';
+  document.getElementById('bk-restore').style.display = 'none';
+  document.getElementById('bk-restore-login-pw').style.display = 'none';
+});
+document.getElementById('bk-preview').addEventListener('click', async function () {
+  var input = document.getElementById('in-backup');
+  var file = input.files && input.files[0];
+  var pw = document.getElementById('bk-restore-pw').value;
+  if (!file) { toast('先选择备份文件'); return; }
+  if (!pw) { toast('输入备份密码'); return; }
+  try {
+    var env = JSON.parse(await file.text());
+    if (!env || env.app !== 'prisma-drive-backup' || !env.kdf || !env.iv || !env.ct) {
+      toast('这不是云盘备份包'); return;
+    }
+    var key = await vaultDerive(pw, env.kdf.salt, env.kdf.iterations);
+    var payload;
+    try { payload = await vaultDecrypt(key, env.iv, env.ct); }
+    catch (e) { toast('备份密码不对，或文件已损坏'); return; }
+    bkPayload = payload;
+    var j = await bkPost('/backup/preview', { backup: payload });
+    var lines = ['<div class="info-card"><b>恢复预览（还没写入）</b><br>' +
+      '备份日期：' + String(payload.exportedAt || '').slice(0, 10) + '<br>' +
+      '文件夹 ' + j.folders.total + ' 个（新建 ' + j.folders.create + '，已有 ' + j.folders.existing + '）<br>' +
+      '文件清单 ' + j.files.total + ' 个（现有文件可恢复标签/收藏/位置 ' + j.files.matched + '，本体不在云盘将跳过 ' + j.files.missing + '）<br>' +
+      '标签 ' + j.tags + ' 个 · 收藏 ' + j.favs + ' 个<br>' +
+      '联系人 ' + j.contacts.total + ' 位（新增 ' + j.contacts.add + '，重复跳过 ' + j.contacts.skip + '）<br>' +
+      '保管器记录 ' + j.vault.total + ' 条（' + j.vault.note + '）'];
+    if (j.warnings && j.warnings.length) lines.push('<br>⚠️ ' + j.warnings.join('<br>⚠️ '));
+    lines.push('<br>不会删除或覆盖现有文件本体。</div>');
+    document.getElementById('bk-preview-box').innerHTML = lines.join('');
+    document.getElementById('bk-restore').style.display = '';
+    document.getElementById('bk-restore-login-pw').style.display = '';
+  } catch (e) { toast(e.message || '预览失败，确认文件完整'); }
+});
+document.getElementById('bk-restore').addEventListener('click', async function () {
+  if (!bkPayload) { toast('先解密预览'); return; }
+  var loginPw = document.getElementById('bk-restore-login-pw').value;
+  if (!loginPw) { toast('输入云盘登录密码确认写入'); return; }
+  if (!confirm('按预览结果恢复写入？不会删除或覆盖现有文件本体。')) return;
+  try {
+    var j = await bkPost('/backup/restore', { password: loginPw, backup: bkPayload });
+    bkPayload = null;
+    document.getElementById('bk-preview-box').innerHTML = '';
+    document.getElementById('bk-restore').style.display = 'none';
+    document.getElementById('bk-restore-login-pw').style.display = 'none';
+    document.getElementById('bk-restore-login-pw').value = '';
+    document.getElementById('bk-restore-pw').value = '';
+    toast('恢复完成：新建文件夹 ' + j.foldersCreated + '，恢复文件元数据 ' + j.filesRestored +
+      '，新增联系人 ' + j.contactsAdded + '，保管器 ' + j.vaultNote + '。刷新页面查看');
+  } catch (e) { toast(e.message || '恢复失败'); }
+});
+
 // ---------- 底部导航 / 页面切换 ----------
 function showView(v) {
   currentView = v;
@@ -5070,6 +5184,262 @@ async function handleVaultReset(req: Request): Promise<Response> {
   return Response.json({ ok: true });
 }
 
+
+// ---------- 备份与恢复 ----------
+// 导出：登录态之外再验登录密码（限速同保管器重置）；返回清单/结构/联系人/保管器密文，
+// 不含文件本体、不含明文密码、不含任何密码哈希；上锁文件夹只记名字，里面文件不进清单。
+// 备份包加密在浏览器端完成，服务器不见备份密码。
+async function verifyLoginPw(req: Request, password: unknown, scope: string): Promise<Response | null> {
+  const ip = clientIp(req) + ":" + scope;
+  const rec = loginFails.get(ip);
+  if (rec && rec.until > Date.now())
+    return Response.json({ error: "密码错太多次了，请 10 分钟后再试" }, { status: 429 });
+  if (!adminPwHash || hashPassword(String(password ?? "")) !== adminPwHash) {
+    const count = (rec?.count ?? 0) + 1;
+    loginFails.set(ip, { count, until: count >= 10 ? Date.now() + 10 * 60 * 1000 : 0 });
+    await Bun.sleep(500);
+    return Response.json({ error: "云盘登录密码不对" }, { status: 403 });
+  }
+  loginFails.delete(ip);
+  return null;
+}
+async function handleBackupExport(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { password?: string };
+  const bad = await verifyLoginPw(req, body.password, "backup-export");
+  if (bad) return bad;
+  const folders = await listFolders();
+  const lockedIds = new Set(folders.filter((f) => f.pw_hash).map((f) => f.id));
+  const folderName = new Map(folders.map((f) => [f.id, f.name]));
+  const files = await listFiles();
+  const visible = files.filter((f) => !(f.folder && lockedIds.has(f.folder)));
+  const contactRows = (await sql`
+    SELECT id, name, phones, emails, org, note FROM contacts ORDER BY name ASC
+  `) as ContactRow[];
+  const contacts = contactRows.map(contactOut);
+  const cards = contacts.map((c) => {
+    const lines = ["BEGIN:VCARD", "VERSION:3.0", "FN:" + vcfEscape(c.name || "（无姓名）")];
+    for (const ph of c.phones) lines.push("TEL;TYPE=CELL:" + ph);
+    for (const em of c.emails) lines.push("EMAIL:" + em);
+    if (c.org) lines.push("ORG:" + vcfEscape(c.org));
+    if (c.note) lines.push("NOTE:" + vcfEscape(c.note));
+    lines.push("END:VCARD");
+    return lines.join("\r\n");
+  });
+  const vaultMeta = await loadVaultMeta();
+  const vaultItems = vaultMeta
+    ? ((await sql`SELECT id, iv, ciphertext FROM vault_items ORDER BY created_at ASC`) as
+        { id: string; iv: string; ciphertext: string }[])
+    : [];
+  return Response.json({
+    app: "prisma-drive-backup-payload",
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    readme: "私人云盘备份包：含文件清单、文件夹结构、标签收藏、联系人和密码保管器密文，不含文件本体与明文密码。" +
+      "恢复：在云盘菜单「备份与恢复」选此文件、输备份密码预览后确认写入。" +
+      "保管器记录仍需原主密码解锁，主密码忘了无法恢复。" +
+      "上锁文件夹只记名字，恢复后为未上锁，请重新设置密码。",
+    folders: folders.map((f) => ({ id: f.id, name: f.name, locked: !!f.pw_hash, createdAt: f.created_at })),
+    files: visible.map((f) => ({
+      id: f.id, name: f.name, mime: f.mime, size: Number(f.size), createdAt: f.created_at,
+      fav: !!f.fav, deletedAt: f.deleted_at, folderId: f.folder,
+      folderName: f.folder ? (folderName.get(f.folder) ?? null) : null,
+      tags: parseTags(f.tags), chunked: !!parseParts(f.parts),
+    })),
+    lockedFilesExcluded: files.length - visible.length,
+    contacts,
+    contactsVcf: cards.length ? cards.join("\r\n") + "\r\n" : "",
+    vault: vaultMeta ? { meta: vaultMeta, items: vaultItems } : null,
+  }, { headers: { "cache-control": "no-store" } });
+}
+type BackupPayload = {
+  folders?: unknown; files?: unknown; contacts?: unknown;
+  vault?: { meta?: unknown; items?: unknown } | null;
+};
+function validBackup(b: unknown): BackupPayload | null {
+  const o = (b ?? {}) as Record<string, unknown>;
+  if (o.app !== "prisma-drive-backup-payload") return null;
+  if (!Array.isArray(o.folders) || o.folders.length > 1000) return null;
+  if (!Array.isArray(o.files) || o.files.length > 50000) return null;
+  if (!Array.isArray(o.contacts) || o.contacts.length > 5000) return null;
+  return o as BackupPayload;
+}
+function backupFolders(b: BackupPayload): { id: string; name: string; locked: boolean }[] {
+  return (b.folders as unknown[]).map((raw) => {
+    const o = (raw ?? {}) as Record<string, unknown>;
+    return { id: String(o.id ?? ""), name: String(o.name ?? "").trim().slice(0, 200), locked: !!o.locked };
+  }).filter((f) => f.name);
+}
+function backupFiles(b: BackupPayload) {
+  return (b.files as unknown[]).map((raw) => {
+    const o = (raw ?? {}) as Record<string, unknown>;
+    return {
+      name: String(o.name ?? "").slice(0, 500), size: Number(o.size ?? -1),
+      fav: !!o.fav, deletedAt: o.deletedAt ? String(o.deletedAt) : null,
+      folderName: o.folderName ? String(o.folderName).slice(0, 200) : null,
+      tags: Array.isArray(o.tags) ? o.tags.map((t) => String(t).trim().slice(0, 20)).filter(Boolean).slice(0, 10) : [],
+    };
+  }).filter((f) => f.name && f.size >= 0);
+}
+async function backupPlan(b: BackupPayload) {
+  const folders = await listFolders();
+  const existingNames = new Set(folders.map((f) => f.name));
+  const bFolders = backupFolders(b);
+  const bFiles = backupFiles(b);
+  const files = await listFiles();
+  const fileKey = (name: string, size: number) => name + "|" + size;
+  const existingKeys = new Set(files.map((f) => fileKey(f.name, Number(f.size))));
+  const matched = bFiles.filter((f) => existingKeys.has(fileKey(f.name, f.size))).length;
+  const contactRows = (await sql`SELECT name, phones FROM contacts`) as { name: string; phones: string }[];
+  const seenContacts = new Set<string>();
+  for (const r of contactRows) {
+    let ph: string[] = [];
+    try { ph = JSON.parse(r.phones); } catch {}
+    seenContacts.add(r.name + "|" + (ph[0] ?? ""));
+  }
+  let contactAdd = 0, contactSkip = 0;
+  for (const raw of b.contacts as unknown[]) {
+    const c = (raw ?? {}) as Record<string, unknown>;
+    const name = String(c.name ?? "").trim().slice(0, 200);
+    const phones = cleanStrList(c.phones);
+    if (!name && !phones.length) { contactSkip++; continue; }
+    if (seenContacts.has(name + "|" + (phones[0] ?? ""))) contactSkip++;
+    else contactAdd++;
+  }
+  const vaultMeta = await loadVaultMeta();
+  const bVaultMeta = b.vault ? validVaultMeta(b.vault.meta) : null;
+  const bVaultItems = b.vault && Array.isArray(b.vault.items) ? b.vault.items : [];
+  let vaultNote = "备份里没有保管器";
+  if (bVaultMeta) {
+    if (!vaultMeta) vaultNote = "当前没有保管器，将整包恢复（仍需原主密码解锁）";
+    else if (vaultMeta.salt === bVaultMeta.salt) vaultNote = "与当前保管器同源，只补缺失记录，不覆盖";
+    else vaultNote = "与当前保管器不是同一个，将跳过不覆盖（如需换回先清空当前保管器再恢复）";
+  }
+  const warnings: string[] = [];
+  if (bFolders.some((f) => f.locked && !existingNames.has(f.name)))
+    warnings.push("备份里的上锁文件夹恢复后为未上锁，请重新设置密码");
+  if (bFiles.length - matched > 0)
+    warnings.push("清单里有 " + (bFiles.length - matched) + " 个文件本体不在当前云盘，只保留清单记录，无法凭备份包找回本体");
+  return {
+    folders: { total: bFolders.length, create: bFolders.filter((f) => !existingNames.has(f.name)).length,
+      existing: bFolders.filter((f) => existingNames.has(f.name)).length },
+    files: { total: bFiles.length, matched, missing: bFiles.length - matched },
+    tags: new Set(bFiles.flatMap((f) => f.tags)).size,
+    favs: bFiles.filter((f) => f.fav).length,
+    contacts: { total: (b.contacts as unknown[]).length, add: contactAdd, skip: contactSkip },
+    vault: { total: bVaultItems.length, note: vaultNote },
+    warnings,
+  };
+}
+async function handleBackupPreview(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { backup?: unknown };
+  const b = validBackup(body.backup);
+  if (!b) return Response.json({ error: "备份内容格式不对" }, { status: 400 });
+  return Response.json(await backupPlan(b));
+}
+async function handleBackupRestore(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { password?: string; backup?: unknown };
+  const bad = await verifyLoginPw(req, body.password, "backup-restore");
+  if (bad) return bad;
+  const b = validBackup(body.backup);
+  if (!b) return Response.json({ error: "备份内容格式不对" }, { status: 400 });
+  // 文件夹：按名字复用已有，缺失新建（恢复为未上锁，不带旧密码哈希）
+  const folders = await listFolders();
+  const byName = new Map(folders.map((f) => [f.name, f.id]));
+  let foldersCreated = 0;
+  for (const bf of backupFolders(b)) {
+    if (byName.has(bf.name)) continue;
+    const id = newId();
+    await sql`INSERT INTO folders (id, name) VALUES (${id}, ${bf.name})`;
+    byName.set(bf.name, id);
+    foldersCreated++;
+  }
+  // 文件：只给现有文件（同名同大小）恢复标签/收藏/所在文件夹，绝不建假记录、不动本体；
+  // 已上锁文件夹里的现有文件不参与，避免绕过锁改元数据。
+  const lockedIds = new Set(folders.filter((f) => f.pw_hash).map((f) => f.id));
+  const files = await listFiles();
+  const byKey = new Map<string, FileRow[]>();
+  for (const f of files) {
+    if (f.folder && lockedIds.has(f.folder)) continue;
+    const k = f.name + "|" + Number(f.size);
+    byKey.set(k, [...(byKey.get(k) ?? []), f]);
+  }
+  let filesRestored = 0;
+  for (const bf of backupFiles(b)) {
+    const candidates = byKey.get(bf.name + "|" + bf.size);
+    if (!candidates || !candidates.length) continue;
+    const target = candidates.shift()!;
+    const destFolder = bf.folderName ? (byName.get(bf.folderName) ?? null) : null;
+    await sql`
+      UPDATE file_meta SET fav = ${bf.fav}, tags = ${JSON.stringify(bf.tags)}, folder = ${destFolder}
+      WHERE id = ${target.id}
+    `;
+    filesRestored++;
+  }
+  // 联系人：缺失才新增，重复跳过，不删不覆盖
+  const contactRows = (await sql`SELECT name, phones FROM contacts`) as { name: string; phones: string }[];
+  const seenContacts = new Set<string>();
+  for (const r of contactRows) {
+    let ph: string[] = [];
+    try { ph = JSON.parse(r.phones); } catch {}
+    seenContacts.add(r.name + "|" + (ph[0] ?? ""));
+  }
+  let contactsAdded = 0;
+  for (const raw of b.contacts as unknown[]) {
+    const c = (raw ?? {}) as Record<string, unknown>;
+    const name = String(c.name ?? "").trim().slice(0, 200);
+    const phones = cleanStrList(c.phones);
+    const emails = cleanStrList(c.emails);
+    const org = String(c.org ?? "").trim().slice(0, 200);
+    const note = String(c.note ?? "").trim().slice(0, 2000);
+    if (!name && !phones.length && !emails.length) continue;
+    const key = name + "|" + (phones[0] ?? "");
+    if (seenContacts.has(key)) continue;
+    seenContacts.add(key);
+    await sql`
+      INSERT INTO contacts (id, name, phones, emails, org, note)
+      VALUES (${newId()}, ${name}, ${JSON.stringify(phones)}, ${JSON.stringify(emails)}, ${org}, ${note})
+    `;
+    contactsAdded++;
+  }
+  // 保管器：没有才整包恢复；同源只补缺失密文；异源跳过，绝不覆盖现有记录
+  let vaultNote = "无备份记录";
+  const bVaultMeta = b.vault ? validVaultMeta(b.vault.meta) : null;
+  const bVaultItems = b.vault && Array.isArray(b.vault.items) ? b.vault.items.slice(0, 5000) : [];
+  if (bVaultMeta) {
+    const vaultMeta = await loadVaultMeta();
+    const validItems: { iv: string; ciphertext: string }[] = [];
+    for (const raw of bVaultItems) {
+      const o = (raw ?? {}) as Record<string, unknown>;
+      const iv = String(o.iv ?? ""), ciphertext = String(o.ciphertext ?? "");
+      if (/^[A-Za-z0-9+/=]{8,128}$/.test(iv) && /^[A-Za-z0-9+/=]{8,65536}$/.test(ciphertext))
+        validItems.push({ iv, ciphertext });
+    }
+    if (!vaultMeta) {
+      await sql`
+        INSERT INTO site_config (key, value) VALUES ('vault_meta', ${JSON.stringify(bVaultMeta)})
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+      `;
+      for (const it of validItems)
+        await sql`INSERT INTO vault_items (id, iv, ciphertext) VALUES (${newId()}, ${it.iv}, ${it.ciphertext})`;
+      vaultNote = "已恢复 " + validItems.length + " 条（用原主密码解锁）";
+    } else if (vaultMeta.salt === bVaultMeta.salt) {
+      const existing = (await sql`SELECT ciphertext FROM vault_items`) as { ciphertext: string }[];
+      const seenCt = new Set(existing.map((r) => r.ciphertext));
+      let added = 0;
+      for (const it of validItems) {
+        if (seenCt.has(it.ciphertext)) continue;
+        seenCt.add(it.ciphertext);
+        await sql`INSERT INTO vault_items (id, iv, ciphertext) VALUES (${newId()}, ${it.iv}, ${it.ciphertext})`;
+        added++;
+      }
+      vaultNote = "同源补回 " + added + " 条";
+    } else {
+      vaultNote = "与当前保管器不同源，已跳过未覆盖";
+    }
+  }
+  return Response.json({ ok: true, foldersCreated, filesRestored, contactsAdded, vaultNote });
+}
+
 // ---------- 路由：除登录/首次设密码外，全部要求登录 ----------
 Bun.serve({
   port: service.port(),
@@ -5159,6 +5529,9 @@ Bun.serve({
       if (req.method === "GET" && path === "/vault/export") return await handleVaultExport();
       if (req.method === "POST" && path === "/vault/import") return await handleVaultImport(req);
       if (req.method === "POST" && path === "/vault/reset") return await handleVaultReset(req);
+      if (req.method === "POST" && path === "/backup/export") return await handleBackupExport(req);
+      if (req.method === "POST" && path === "/backup/preview") return await handleBackupPreview(req);
+      if (req.method === "POST" && path === "/backup/restore") return await handleBackupRestore(req);
       // 旧版分享链接（/f/、/unlock/、/set-file-password/、/set-password）已全部移除，统一 404
       return new Response("Not Found", { status: 404 });
     } catch (e) {
