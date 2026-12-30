@@ -1196,6 +1196,15 @@ ${THEME_HEAD}
   .switch input:checked + .track { background: var(--grad-tab); }
   .switch input:checked + .track::after { transform: translateX(20px); }
   .menu-note { padding: 12px 18px 16px 62px; color: var(--muted); font-size: 12.5px; line-height: 1.75; }
+  /* 可折叠卡片 */
+  .fold-head { cursor: pointer; -webkit-tap-highlight-color: transparent; }
+  .fold-head .fold-chev { margin-left: auto; color: var(--faint2); font-size: 15px; transition: transform .25s; flex-shrink: 0; padding-left: 8px; }
+  .fold-open > .fold-head .fold-chev, .fold-open > .sec-title .fold-chev { transform: rotate(180deg); }
+  .fold-body { display: grid; grid-template-rows: 0fr; transition: grid-template-rows .3s ease; }
+  .fold-open > .fold-body { grid-template-rows: 1fr; }
+  .fold-body > .fold-inner { overflow: hidden; min-height: 0; }
+  .fold-sec > .sec-title { cursor: pointer; -webkit-tap-highlight-color: transparent; }
+  .fold-sec .fold-chev { color: var(--faint2); font-size: 13px; transition: transform .25s; }
   .trash-note { color: var(--muted); font-size: 13px; line-height: 1.8; margin: 2px 2px 14px; }
   .page-title { font-size: 21px; font-weight: 700; color: var(--text-strong); margin: 2px 2px 14px; display: flex; align-items: center; gap: 10px; }
   .back-btn {
@@ -1320,10 +1329,14 @@ ${THEME_HEAD}
       <button type="button" data-cat="audio"><span class="qi">🎵</span>音乐<small id="cat-audio-n">-</small></button>
       <button type="button" data-cat="doc"><span class="qi">📄</span>文档<small id="cat-doc-n">-</small></button>
     </div>
-    <div class="sec-title">🏷️ 标签</div>
-    <div id="home-tags" class="tag-chips"></div>
-    <div class="sec-title">⭐ 收藏<span class="more" data-goto-fav>查看全部 ›</span></div>
-    <div id="home-fav"></div>
+    <div class="fold-sec" data-fold="home-tags" data-fold-default="open">
+      <div class="sec-title">🏷️ 标签<span class="fold-chev">▾</span></div>
+      <div id="home-tags" class="tag-chips"></div>
+    </div>
+    <div class="fold-sec" data-fold="home-fav" data-fold-default="open">
+      <div class="sec-title">⭐ 收藏<span class="fold-chev">▾</span><span class="more" data-goto-fav>查看全部 ›</span></div>
+      <div id="home-fav"></div>
+    </div>
   </section>
 
   <!-- 云盘 -->
@@ -1361,19 +1374,19 @@ ${THEME_HEAD}
   <!-- 菜单 -->
   <section class="view" id="view-menu">
     <div class="page-title">菜单</div>
-    <div class="menu-card">
-      <div class="menu-row"><span class="mi">💾</span><span class="mt">存储空间<small id="menu-storage">-</small></span></div>
+    <div class="menu-card" data-fold="menu-nav" data-fold-default="open">
+      <div class="menu-row fold-head"><span class="mi">💾</span><span class="mt">存储空间<small id="menu-storage">-</small></span><span class="fold-chev">▾</span></div>
       <button type="button" class="menu-row" data-goto="trash"><span class="mi">🗑️</span><span class="mt">回收站<small id="menu-trash">-</small></span><span class="chev">›</span></button>
       <button type="button" class="menu-row" data-goto="dedupe"><span class="mi">🧹</span><span class="mt">文件去重<small>内容完全相同的文件分组清理，删到回收站</small></span><span class="chev">›</span></button>
       <button type="button" class="menu-row" data-goto="contacts"><span class="mi">📇</span><span class="mt">联系人<small>电话簿备份，导入 .vcf / 手动添加</small></span><span class="chev">›</span></button>
       <button type="button" class="menu-row" data-goto="vault"><span class="mi">🔐</span><span class="mt">密码保管器<small>端到端加密，服务器只存密文</small></span><span class="chev">›</span></button>
     </div>
-    <div class="menu-card">
-      <div class="menu-row"><span class="mi">🧰</span><span class="mt">空间工具<small>大文件排行 · 空文件夹清理（上锁文件夹不参与）</small></span></div>
+    <div class="menu-card" data-fold="menu-tools" data-fold-default="closed">
+      <div class="menu-row fold-head"><span class="mi">🧰</span><span class="mt">空间工具<small>大文件排行 · 空文件夹清理（上锁文件夹不参与）</small></span><span class="fold-chev">▾</span></div>
       <div id="menu-tools" class="menu-sub" style="padding-left:18px"></div>
     </div>
-    <div class="menu-card">
-      <div class="menu-row"><span class="mi">🎨</span><span class="mt">主题风格<small>点选即切换，自动记住</small></span></div>
+    <div class="menu-card" data-fold="menu-theme" data-fold-default="closed">
+      <div class="menu-row fold-head"><span class="mi">🎨</span><span class="mt">主题风格<small>点选即切换，自动记住</small></span><span class="fold-chev">▾</span></div>
       <div class="theme-list">
         <button type="button" class="theme-opt" data-theme-set="blue"><span class="sw td-blue"></span>清爽蓝<span class="chk">✓</span></button>
         <button type="button" class="theme-opt" data-theme-set="dark"><span class="sw td-dark"></span>深夜黑<span class="chk">✓</span></button>
@@ -1381,14 +1394,14 @@ ${THEME_HEAD}
         <button type="button" class="theme-opt" data-theme-set="mint"><span class="sw td-mint"></span>薄荷绿<span class="chk">✓</span></button>
       </div>
     </div>
-    <div class="menu-card">
-      <div class="menu-row"><span class="mi">⚙️</span><span class="mt">高级</span></div>
+    <div class="menu-card" data-fold="menu-advanced" data-fold-default="closed">
+      <div class="menu-row fold-head"><span class="mi">⚙️</span><span class="mt">高级</span><span class="fold-chev">▾</span></div>
       <label class="menu-row" style="cursor:pointer"><span class="mi">🖼️</span><span class="mt">保存图片到照片<small>点「保存到相册」时优先弹出系统面板存入照片</small></span><span class="switch"><input type="checkbox" id="pref-save-photo"><span class="track"></span></span></label>
       <label class="menu-row" style="cursor:pointer"><span class="mi">🎬</span><span class="mt">保存视频到照片<small>点「保存到相册」时优先弹出系统面板存入照片</small></span><span class="switch"><input type="checkbox" id="pref-save-video"><span class="track"></span></span></label>
       <div class="menu-note">说明：网页版没法像 App 那样自动把文件写进相册。打开开关后，点「保存到相册」会弹出手机的系统分享面板，在里面选「存储图像 / 存储视频」就能存进照片；关掉则直接下载到文件。偏好只存在这台设备的浏览器里。</div>
     </div>
-    <div class="menu-card">
-      <div class="menu-row"><span class="mi">🔒</span><span class="mt">修改登录密码</span></div>
+    <div class="menu-card" data-fold="menu-account" data-fold-default="closed">
+      <div class="menu-row fold-head"><span class="mi">🔒</span><span class="mt">修改登录密码</span><span class="fold-chev">▾</span></div>
       <div class="menu-sub">
         <form class="pwform" method="post" action="/change-password" style="margin-top:0">
           <input type="password" name="old" placeholder="当前密码" autocomplete="current-password" required>
@@ -1396,7 +1409,7 @@ ${THEME_HEAD}
           <button type="submit">修改</button>
         </form>
       </div>
-      <form method="post" action="/logout"><button type="submit" class="menu-row danger"><span class="mi">🚪</span><span class="mt">退出登录</span></button></form>
+      <form method="post" action="/logout" data-fold-keep><button type="submit" class="menu-row danger"><span class="mi">🚪</span><span class="mt">退出登录</span></button></form>
     </div>
   </section>
 
@@ -3719,6 +3732,39 @@ document.addEventListener('click', function (e) {
     setTimeout(function () { setSheet(false); }, 350);
   }
 });
+
+// ---------- 可折叠卡片（菜单页卡片 + 主页标签/收藏，状态存 localStorage） ----------
+(function initFolds() {
+  var saved = {};
+  try { saved = JSON.parse(localStorage.getItem('drive-folds') || '{}') || {}; } catch (e) {}
+  document.querySelectorAll('[data-fold]').forEach(function (card) {
+    var head = card.firstElementChild;
+    if (!head) return;
+    var body = document.createElement('div'); body.className = 'fold-body';
+    var inner = document.createElement('div'); inner.className = 'fold-inner';
+    body.appendChild(inner);
+    var keep = [];
+    Array.prototype.slice.call(card.children).forEach(function (ch, i) {
+      if (i === 0) return;
+      if (ch.hasAttribute('data-fold-keep')) keep.push(ch); else inner.appendChild(ch);
+    });
+    keep.forEach(function (ch) { card.appendChild(ch); });
+    card.insertBefore(body, keep[0] || null);
+    var key = card.dataset.fold;
+    var open = key in saved ? !!saved[key] : card.dataset.foldDefault === 'open';
+    card.classList.toggle('fold-open', open);
+    head.setAttribute('role', 'button');
+    head.setAttribute('aria-expanded', open ? 'true' : 'false');
+    head.addEventListener('click', function (e) {
+      if (e.target.closest('.more')) return; // 收藏「查看全部」不触发折叠
+      var now = !card.classList.contains('fold-open');
+      card.classList.toggle('fold-open', now);
+      head.setAttribute('aria-expanded', now ? 'true' : 'false');
+      saved[key] = now;
+      try { localStorage.setItem('drive-folds', JSON.stringify(saved)); } catch (err) {}
+    });
+  });
+})();
 
 renderAll();
 // 改密码结果提示在菜单页；上传刷新后回到刚才的页面
