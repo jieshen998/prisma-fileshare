@@ -3475,8 +3475,25 @@ function renderVault() {
       '<div class="edit-panel open">' +
       '<div class="ep-title">输入主密码</div>' +
       '<input id="vt-pw" type="password" placeholder="主密码" autocomplete="current-password">' +
-      '<div class="item-acts"><button type="button" class="tool-btn primary" id="vt-unlock">解锁</button></div></div>';
+      '<div class="item-acts"><button type="button" class="tool-btn primary" id="vt-unlock">解锁</button></div>' +
+      '<div style="margin-top:14px;text-align:center"><button type="button" class="mini-btn" id="vt-reset-open" style="color:var(--danger,#dc2626)">忘记主密码？清空重置保管器</button></div></div>' +
+      '<div class="edit-panel" id="vt-reset-panel">' +
+      '<div class="warn-card">⚠️ <b>清空重置后，保管器里的全部旧记录会被永久删除、无法恢复</b>（主密码忘了本就解不开）。' +
+      '重置后需要重新设置主密码，记录要一条条重新录。确定要清空的话，输入云盘登录密码确认。</div>' +
+      '<div class="ep-title">输入云盘登录密码确认清空</div>' +
+      '<input id="vt-reset-pw" type="password" placeholder="云盘登录密码（不是主密码）" autocomplete="current-password">' +
+      '<div class="item-acts"><button type="button" class="tool-btn" id="vt-reset-cancel">取消</button>' +
+      '<button type="button" class="tool-btn" id="vt-reset-go" style="color:var(--danger,#dc2626)">清空全部记录并重置</button></div></div>';
     document.getElementById('vt-unlock').addEventListener('click', vaultUnlock);
+    document.getElementById('vt-reset-open').addEventListener('click', function () {
+      document.getElementById('vt-reset-panel').classList.add('open');
+      document.getElementById('vt-reset-pw').focus();
+    });
+    document.getElementById('vt-reset-cancel').addEventListener('click', function () {
+      document.getElementById('vt-reset-panel').classList.remove('open');
+      document.getElementById('vt-reset-pw').value = '';
+    });
+    document.getElementById('vt-reset-go').addEventListener('click', vaultReset);
     document.getElementById('vt-pw').addEventListener('keydown', function (e) {
       if (e.key === 'Enter') vaultUnlock();
     });
@@ -3614,6 +3631,22 @@ async function vaultSetup() {
     renderVault();
     toast('保管器已创建，记住你的主密码');
   } catch (e) { toast('创建失败，稍后再试'); }
+}
+async function vaultReset() {
+  var pw = document.getElementById('vt-reset-pw').value;
+  if (!pw) { toast('先输入云盘登录密码'); return; }
+  if (!confirm('最后确认：清空保管器全部旧记录？\n删除后无法恢复，只能重新设置主密码、重新录入。')) return;
+  try {
+    var r = await fetch('/vault/reset', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ password: pw })
+    });
+    var j = await r.json().catch(function () { return {}; });
+    if (!r.ok) throw new Error(j.error || '重置失败，稍后再试');
+    vaultKey = null; vaultItems = []; vaultShown = {}; vaultEditId = ''; vaultMeta = null;
+    toast('保管器已清空，请设置新的主密码');
+    await initVault();
+  } catch (e) { toast(e.message); }
 }
 async function vaultUnlock() {
   var pw = document.getElementById('vt-pw').value;
@@ -5015,6 +5048,28 @@ async function handleVaultImport(req: Request): Promise<Response> {
   return Response.json({ ok: true, count: items.length });
 }
 
+// 忘记主密码：端到端加密无法恢复，只能清空重设。
+// 必须输入云盘登录密码确认（路由层已校验登录态，这里再验一次密码防误触/借用已登录设备），
+// 错密码复用 loginFails 限速：同 IP 错 10 次锁 10 分钟，每次失败再延迟 0.5 秒防爆破。
+// 只删密文与 meta，不提供任何绕过加密查看旧记录的后门。
+async function handleVaultReset(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { password?: string };
+  const ip = clientIp(req) + ":vault-reset";
+  const rec = loginFails.get(ip);
+  if (rec && rec.until > Date.now())
+    return Response.json({ error: "密码错太多次了，请 10 分钟后再试" }, { status: 429 });
+  if (!adminPwHash || hashPassword(String(body.password ?? "")) !== adminPwHash) {
+    const count = (rec?.count ?? 0) + 1;
+    loginFails.set(ip, { count, until: count >= 10 ? Date.now() + 10 * 60 * 1000 : 0 });
+    await Bun.sleep(500);
+    return Response.json({ error: "云盘登录密码不对，未清空" }, { status: 403 });
+  }
+  loginFails.delete(ip);
+  await sql`DELETE FROM vault_items`;
+  await sql`DELETE FROM site_config WHERE key = 'vault_meta'`;
+  return Response.json({ ok: true });
+}
+
 // ---------- 路由：除登录/首次设密码外，全部要求登录 ----------
 Bun.serve({
   port: service.port(),
@@ -5103,6 +5158,7 @@ Bun.serve({
       if (req.method === "POST" && path === "/vault/delete") return await handleVaultDelete(req);
       if (req.method === "GET" && path === "/vault/export") return await handleVaultExport();
       if (req.method === "POST" && path === "/vault/import") return await handleVaultImport(req);
+      if (req.method === "POST" && path === "/vault/reset") return await handleVaultReset(req);
       // 旧版分享链接（/f/、/unlock/、/set-file-password/、/set-password）已全部移除，统一 404
       return new Response("Not Found", { status: 404 });
     } catch (e) {
