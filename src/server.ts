@@ -1268,8 +1268,6 @@ ${THEME_HEAD}
     </div>
     <div class="sec-title">⭐ 收藏<span class="more" data-goto-fav>查看全部 ›</span></div>
     <div id="home-fav"></div>
-    <div class="sec-title">近期<span class="more" data-goto="drive">全部文件 ›</span></div>
-    <div id="home-recent"></div>
   </section>
 
   <!-- 云盘 -->
@@ -1284,16 +1282,14 @@ ${THEME_HEAD}
       <span class="folder-bar-name" id="folder-bar-name"></span>
       <button type="button" class="mini" id="folder-rename">重命名</button>
       <button type="button" class="mini" id="folder-lock">🔒 密码</button>
+      <button type="button" class="mini" id="folder-new2">＋ 新建文件夹</button>
       <button type="button" class="mini del" id="folder-delete">删除文件夹</button>
     </div>
     <div id="folders-sec">
       <div class="sec-title" style="margin-top:4px">📁 文件夹<span class="more" id="folder-new">＋ 新建文件夹</span></div>
       <div id="folders"></div>
     </div>
-    <div id="drop">
-      <div class="big">⬆️ 点击选择，或把文件拖到这里</div>
-      <div class="small">可一次多选照片、视频、文件 · 超过 900MB 的大文件会自动分片上传（上限约 20GB，下载后观看）</div>
-    </div>
+    <div id="drop" style="display:none"></div>
     <div class="toolbar">
       <button class="tab on" data-f="all">全部</button>
       <button class="tab" data-f="fav">⭐ 收藏</button>
@@ -2286,6 +2282,7 @@ async function openFolder(fo) {
   renderAll();
 }
 document.getElementById('folder-new').addEventListener('click', createFolderFlow);
+var fn2=document.getElementById('folder-new2'); if(fn2) fn2.addEventListener('click', createFolderFlow);
 document.getElementById('folder-back').addEventListener('click', function () {
   currentFolder = '';
   renderAll();
@@ -2679,7 +2676,7 @@ function renderHome() {
     ? '<div class="recent-grid">' + favs.map(miniTile).join('') + '</div>'
     : '<div class="empty" style="padding:18px 0">还没有收藏，点文件右上角的 ☆ 就能收藏</div>';
   var recent = act.slice(0, 6);
-  document.getElementById('home-recent').innerHTML = recent.length
+  var hr=document.getElementById('home-recent'); if(hr) hr.innerHTML = recent.length
     ? '<div class="recent-grid">' + recent.map(miniTile).join('') + '</div>'
     : '<div class="empty"><div class="big">☁️</div>云盘还是空的，点右下角 + 上传第一批照片试试</div>';
 }
