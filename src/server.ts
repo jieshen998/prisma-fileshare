@@ -2,6 +2,7 @@
 // 文件本体存在 Prisma 的 S3 桶存储里，文件名/大小等信息存在 Postgres 里。
 // 纯私人使用：没有分享链接、没有公开预览页，所有页面和文件都必须登录后才能访问。
 import { SQL } from "bun";
+import { deflateRawSync, inflateRawSync } from "node:zlib";
 import service from "./service.ts";
 
 const { db, store } = service.load();
@@ -890,6 +891,11 @@ ${THEME_HEAD}
   body.selecting .star { display: none; }
   #act-mask { position: fixed; inset: 0; background: rgba(8,14,26,.45); z-index: 64; opacity: 0; pointer-events: none; transition: opacity .22s; }
   #act-mask.open { opacity: 1; pointer-events: auto; }
+  #editor { position: fixed; inset: 0; z-index: 90; background: var(--bg); display: none; flex-direction: column; }
+  #editor.open { display: flex; }
+  #editor .ed-bar { display: flex; align-items: center; gap: 8px; padding: 14px 16px; }
+  #editor .ed-name { font-weight: 700; font-size: 16px; margin-right: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #ed-text { flex: 1; margin: 0 16px 16px; padding: 14px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); color: var(--text); font-size: 15px; line-height: 1.6; resize: none; outline: none; }
   #act-sheet {
     position: fixed; left: 50%; transform: translate(-50%, 24px); z-index: 65;
     bottom: calc(16px + env(safe-area-inset-bottom));
@@ -1285,6 +1291,7 @@ ${THEME_HEAD}
       <button type="button" class="mini" id="folder-rename">重命名</button>
       <button type="button" class="mini" id="folder-lock">🔒 密码</button>
       <button type="button" class="mini" id="folder-new2">＋ 新建文件夹</button>
+      <button type="button" class="mini" id="folder-newtext">📝 新建文本文档</button>
       <button type="button" class="mini del" id="folder-delete">删除文件夹</button>
     </div>
     <div class="toolbar searchbar"><input id="search" type="search" placeholder="🔍 搜索文件名（跨文件夹）…"></div>
@@ -1398,6 +1405,7 @@ ${THEME_HEAD}
   <label class="sheet-item" for="in-photo" data-close-sheet="1"><span class="si">🖼️</span><span>从照片中选择<small>图片和视频，可多选</small></span></label>
   <label class="sheet-item" for="in-camera" data-close-sheet="1"><span class="si">📷</span><span>拍照<small>拍完直接上传备份</small></span></label>
   <label class="sheet-item" for="in-file" data-close-sheet="1"><span class="si">📁</span><span>从文件中导入<small>任意文件，可多选</small></span></label>
+  <button type="button" class="sheet-item" id="sheet-newtext" style="width:100%;text-align:left;background:none;border:none;cursor:pointer"><span class="si">📝</span><span>新建文本文档<small>建在当前文件夹，可直接编辑</small></span></button>
 </div>
 <input id="in-photo" class="hidden-file" type="file" accept="image/*,video/*" multiple>
 <input id="in-camera" class="hidden-file" type="file" accept="image/*" capture="environment">
@@ -1419,6 +1427,12 @@ ${THEME_HEAD}
     <button type="button" id="batch-all">全选</button>
     <button type="button" id="batch-cancel">取消</button></div>
   <div class="batch-ops" id="batch-ops"></div>
+</div>
+<div id="editor">
+  <div class="ed-bar"><span class="ed-name" id="ed-name"></span>
+    <button type="button" class="mini" id="ed-close">关闭</button>
+    <button type="button" class="mini" id="ed-save">💾 保存</button></div>
+  <textarea id="ed-text" placeholder="在这里写…"></textarea>
 </div>
 <div id="toast"></div>
 <div id="viewer">
@@ -1551,7 +1565,7 @@ function tileHtml(f) {
     '<button type="button" class="dots" data-menu="' + f.id + '" title="操作">···</button></div></div>';
 }
 function rowHtml(f) {
-  var openable = (kind(f) === 'audio' || kind(f) === 'pdf');
+  var openable = (kind(f) === 'audio' || kind(f) === 'pdf' || /\.(txt|md)$/i.test(f.name));
   return '<div class="row' + selCls(f) + '" data-file="' + f.id + '"><span class="sel-check">✓</span>' +
     '<div class="ico"' + (openable ? ' data-open="' + f.id + '" style="cursor:pointer"' : '') + '>' + icon(f) + '</div>' +
     '<div class="meta"' + (openable ? ' data-open="' + f.id + '" style="cursor:pointer"' : '') + '><div class="name" title="' + esc(f.name) + '">' + esc(f.name) + '</div>' +
@@ -1702,7 +1716,11 @@ function openActionSheet(f) {
     if (k === 'image' || k === 'video') item('save', '🖼️', '保存到相册');
     item('download', '⬇️', '下载');
     item('rename', '✏️', '重命名');
+    if (/\.(txt|md)$/i.test(f.name)) item('edit', '📝', '编辑文本');
     item('copy', '📄', '复制到…');
+    item('zip', '🗜️', '压缩为 ZIP');
+    if (/\.zip$/i.test(f.name)) item('unzip', '📂', '解压到文件夹');
+    else if (/\.(rar|7z|tar|gz)$/i.test(f.name)) item('unzip-unsupported', '📂', '解压（仅支持 ZIP）');
     item('move', '✂️', '剪切（移动）到…');
     item('locate', '📍', '定位到所在文件夹');
     item('delete', '🗑️', '移至回收站', true);
@@ -1753,10 +1771,103 @@ document.getElementById('act-body').addEventListener('click', function (e) {
   else if (act === 'move') openPosSheet('move', null, f);
   else if (act === 'copy') openPosSheet('copy', null, f);
   else if (act === 'locate') locateFile(f);
+  else if (act === 'edit') openEditor(f);
+  else if (act === 'zip') zipFilesFlow([f]);
+  else if (act === 'unzip') unzipFlow(f);
+  else if (act === 'unzip-unsupported') toast('只支持解压 ZIP，rar/7z/tar 等暂不支持');
   else if (act === 'delete') deleteFile(f, false);
   else if (act === 'restore') restoreFile(f);
   else if (act === 'purge') purgeFile(f, false);
 });
+
+// ---------- 文本文档 / 压缩 / 解压（客户端） ----------
+var edFile = null;
+async function newTextFlow(folderId) {
+  var name = prompt('新建文本文档名称', '新建文本文档.txt');
+  if (name === null) return;
+  name = name.trim();
+  if (!name) { toast('名称不能为空'); return; }
+  var dest = folderId !== undefined ? folderId
+    : (currentFolder && currentFolder !== '__uncat__' ? currentFolder : '');
+  try {
+    var j = await folderApi('/text/create', { name: name, folder: dest });
+    FILES.unshift(j.file);
+    renderAll();
+    toast('已新建「' + j.file.name + '」');
+    openEditor(j.file);
+  } catch (e) { toast(e.message); }
+}
+async function openEditor(f) {
+  try {
+    var r = await fetch('/text/' + f.id);
+    var j = await r.json().catch(function () { return {}; });
+    if (!r.ok) throw new Error(j.error || '打开失败');
+    edFile = f;
+    document.getElementById('ed-name').textContent = '📝 ' + f.name;
+    document.getElementById('ed-text').value = j.content || '';
+    document.getElementById('editor').classList.add('open');
+  } catch (e) { toast(e.message); }
+}
+document.getElementById('ed-close').addEventListener('click', function () {
+  document.getElementById('editor').classList.remove('open');
+  edFile = null;
+});
+document.getElementById('ed-save').addEventListener('click', async function () {
+  if (!edFile) return;
+  try {
+    var j = await folderApi('/text/save', { fileId: edFile.id, content: document.getElementById('ed-text').value });
+    edFile.size = j.size;
+    renderAll();
+    toast('💾 已保存');
+  } catch (e) { toast(e.message); }
+});
+async function zipFilesFlow(list) {
+  var total = list.reduce(function (t, f) { return t + f.size; }, 0);
+  if (total > 200 * 1024 * 1024) { toast('总大小超过 200MB 上限，不能压缩'); return; }
+  var defName = list.length === 1 ? list[0].name.replace(/\.[^.]+$/, '') + '.zip' : '压缩包.zip';
+  var name = prompt('压缩为 ZIP，名称：', defName);
+  if (name === null) return;
+  toast('正在压缩，文件大时稍等…');
+  try {
+    var dest = currentFolder && currentFolder !== '__uncat__' ? currentFolder : '';
+    var j = await folderApi('/zip/create', {
+      fileIds: list.map(function (f) { return f.id; }), name: name.trim(), destFolder: dest,
+    });
+    FILES.unshift(j.file);
+    exitSelect();
+    renderAll();
+    toast('🗜️ 已压缩为「' + j.file.name + '」');
+  } catch (e) { toast(e.message); }
+}
+async function zipFolderFlow(fo) {
+  if (fo.locked && !fo.unlocked) { toast('这个文件夹已上锁，先解锁再压缩'); return; }
+  toast('正在压缩文件夹，文件大时稍等…');
+  try {
+    var j = await folderApi('/zip/create', { folderId: fo.id });
+    FILES.unshift(j.file);
+    renderAll();
+    toast('🗜️ 已压缩为「' + j.file.name + '」（在未分类里）');
+  } catch (e) { toast(e.message); }
+}
+async function unzipFlow(f) {
+  if (!confirm('把「' + f.name + '」解压到新建文件夹？')) return;
+  toast('正在解压，文件大时稍等…');
+  try {
+    var j = await folderApi('/zip/extract', { fileId: f.id });
+    FOLDERS.push({ id: j.folder.id, name: j.folder.name, locked: false, unlocked: false, count: 0, size: 0 });
+    (j.files || []).forEach(function (nf) { FILES.push(nf); });
+    FILES.sort(function (a, b) { return b.created - a.created; });
+    currentFolder = j.folder.id;
+    keyword = '';
+    var si = document.getElementById('search'); if (si) si.value = '';
+    showView('drive');
+    renderAll();
+    toast('📂 已解压 ' + (j.files || []).length + ' 个文件到「' + j.folder.name + '」');
+  } catch (e) { toast(e.message); }
+}
+document.getElementById('sheet-newtext').addEventListener('click', function () { setSheet(false); newTextFlow(); });
+var fnt = document.getElementById('folder-newtext');
+if (fnt) fnt.addEventListener('click', function () { newTextFlow(); });
 
 function locateFile(f) {
   keyword = '';
@@ -1802,7 +1913,7 @@ function updateBatchBar() {
   var inTrash = list.length && list.every(function (f) { return f.deleted; });
   var ops = inTrash
     ? [['restore', '恢复'], ['download', '下载'], ['purge', '彻底删除', 1]]
-    : [['download', '下载'], ['copy', '复制'], ['move', '剪切'], ['fav', '收藏'], ['delete', '删除', 1]];
+    : [['download', '下载'], ['copy', '复制'], ['move', '剪切'], ['zip', '压缩'], ['fav', '收藏'], ['delete', '删除', 1]];
   document.getElementById('batch-ops').innerHTML = ops.map(function (o) {
     return '<button type="button" class="' + (o[2] ? 'danger' : '') + '" data-batch="' + o[0] + '">' + o[1] + '</button>';
   }).join('');
@@ -1831,6 +1942,8 @@ document.getElementById('batch-ops').addEventListener('click', async function (e
     openPosSheet('move', null, null, list);
   } else if (act === 'copy') {
     openPosSheet('copy', null, null, list);
+  } else if (act === 'zip') {
+    zipFilesFlow(list);
   } else if (act === 'fav') {
     var todo = list.filter(function (f) { return !f.fav; });
     for (var i = 0; i < todo.length; i++) {
@@ -1997,7 +2110,11 @@ document.addEventListener('click', function (e) {
     return;
   }
   var open = e.target.closest('[data-open]');
-  if (open) { openViewer(open.dataset.open); return; }
+  if (open) {
+    var of = fileById(open.dataset.open);
+    if (of && /\.(txt|md)$/i.test(of.name) && !of.deleted) { openEditor(of); return; }
+    openViewer(open.dataset.open); return;
+  }
   var del = e.target.closest('[data-del]');
   if (del) {
     var f = FILES.find(function (x) { return x.id === del.dataset.del; });
@@ -2319,13 +2436,15 @@ document.addEventListener('click', function (e) {
     var fo = folderById(menu.dataset.folderMenu);
     if (!fo) return;
     var act = prompt('文件夹「' + fo.name + '」操作：输入数字\\n1 打开\\n2 重命名\\n3 新建文件夹\\n4 复制文件夹\\n5 ' +
-      (fo.locked ? '改/取消密码' : '设置密码锁') + '\\n6 删除文件夹（文件移到未分类）', '1');
+      (fo.locked ? '改/取消密码' : '设置密码锁') + '\\n6 删除文件夹（文件移到未分类）\\n7 压缩为 ZIP\\n8 在里面新建文本文档', '1');
     if (act === '1') openFolder(fo);
     else if (act === '2') renameFolderFlow(fo);
     else if (act === '3') createFolderFlow();
     else if (act === '4') copyFolderFlow(fo);
     else if (act === '5') folderPasswordFlow(fo);
     else if (act === '6') deleteFolderFlow(fo);
+    else if (act === '7') zipFolderFlow(fo);
+    else if (act === '8') newTextFlow(fo.id);
     return;
   }
   var card = e.target.closest('[data-folder-open]');
@@ -3840,6 +3959,355 @@ async function handleFolderCopy(req: Request): Promise<Response> {
   });
 }
 
+// ---------- 文本文档 / 压缩 / 解压 ----------
+const TEXT_MAX = 2 * 1024 * 1024; // 文本编辑上限 2MB
+const ZIP_MAX_TOTAL = 200 * 1024 * 1024; // 压缩/解压总大小上限 200MB（内存打包）
+const ZIP_MAX_COUNT = 500;
+async function putObject(key: string, data: Uint8Array, mime: string): Promise<void> {
+  const putUrl = s3.presign(key, { method: "PUT", expiresIn: 3600 });
+  const put = await fetch(putUrl, {
+    method: "PUT", body: data,
+    headers: { "content-length": String(data.length), "content-type": mime },
+  });
+  if (!put.ok) throw new Error("写入失败（" + put.status + "）");
+  if (!(await s3.file(key).exists())) throw new Error("保存失败，请重试");
+}
+async function readFileBytes(row: FileRow): Promise<Uint8Array> {
+  const parts = parseParts(row.parts);
+  if (!parts) return new Uint8Array(await s3.file(row.id).arrayBuffer());
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (const p of parts) {
+    const b = new Uint8Array(await s3.file(p.key).arrayBuffer());
+    chunks.push(b); total += b.length;
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.length; }
+  return out;
+}
+async function getFileRow(id: string): Promise<FileRow | null> {
+  if (!ID_RE.test(id)) return null;
+  const rows = (await sql`
+    SELECT id, name, mime, size, created_at, fav, deleted_at, folder, parts FROM file_meta WHERE id = ${id}
+  `) as FileRow[];
+  return rows[0] && !rows[0].deleted_at ? rows[0] : null;
+}
+function isTextName(name: string, mime: string): boolean {
+  return /\.(txt|md|log|csv|json)$/i.test(name) || mime.startsWith("text/");
+}
+async function handleTextCreate(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { name?: string; folder?: string };
+  let name = (body.name ?? "").trim().slice(0, 200) || "新建文本文档.txt";
+  if (!/\.[a-z0-9]{1,10}$/i.test(name)) name += ".txt";
+  const target = await resolveTargetFolder(req, body.folder);
+  if ("error" in target) return Response.json({ error: target.error }, { status: target.status });
+  const id = newId();
+  try {
+    await putObject(id, new Uint8Array(0), "text/plain; charset=utf-8");
+    const rows = (await sql`
+      INSERT INTO file_meta (id, name, mime, size, folder, parts)
+      VALUES (${id}, ${name}, ${"text/plain"}, ${0}, ${target.folder}, ${null})
+      RETURNING id, name, mime, size, created_at, fav, deleted_at, folder, parts
+    `) as FileRow[];
+    return Response.json({ ok: true, file: fileOut(rows[0]!) });
+  } catch (e) {
+    try { await s3.delete(id); } catch {}
+    return Response.json({ error: "新建失败：" + (e instanceof Error ? e.message : "稍后再试") }, { status: 500 });
+  }
+}
+async function handleTextGet(req: Request, id: string): Promise<Response> {
+  const row = await getFileRow(id);
+  if (!row) return Response.json({ error: "文件不存在" }, { status: 404 });
+  if (await fileLockedFor(req, id))
+    return Response.json({ error: "这个文件在上锁文件夹里，先解锁再操作" }, { status: 403 });
+  if (!isTextName(row.name, row.mime)) return Response.json({ error: "不是文本文档" }, { status: 400 });
+  if (Number(row.size) > TEXT_MAX) return Response.json({ error: "文件超过 2MB，不能在线编辑，请下载查看" }, { status: 400 });
+  const bytes = await readFileBytes(row);
+  return Response.json({ ok: true, name: row.name, content: new TextDecoder().decode(bytes) });
+}
+async function handleTextSave(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { fileId?: string; content?: string };
+  const row = await getFileRow((body.fileId ?? "").trim());
+  if (!row) return Response.json({ error: "文件不存在" }, { status: 404 });
+  if (await fileLockedFor(req, row.id))
+    return Response.json({ error: "这个文件在上锁文件夹里，先解锁再操作" }, { status: 403 });
+  if (!isTextName(row.name, row.mime)) return Response.json({ error: "不是文本文档" }, { status: 400 });
+  if (parseParts(row.parts)) return Response.json({ error: "分片大文件不能在线编辑" }, { status: 400 });
+  const bytes = new TextEncoder().encode(String(body.content ?? ""));
+  if (bytes.length > TEXT_MAX) return Response.json({ error: "内容超过 2MB 上限，未保存" }, { status: 400 });
+  try {
+    await putObject(row.id, bytes, "text/plain; charset=utf-8");
+    await sql`UPDATE file_meta SET size = ${bytes.length} WHERE id = ${row.id}`;
+    return Response.json({ ok: true, size: bytes.length });
+  } catch (e) {
+    return Response.json({ error: "保存失败：" + (e instanceof Error ? e.message : "稍后再试") }, { status: 500 });
+  }
+}
+
+// ZIP 手写实现（store + deflate），不加依赖
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+function crc32(data: Uint8Array): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < data.length; i++) c = CRC_TABLE[(c ^ data[i]!) & 0xff]! ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+function dosTime(d: Date): { time: number; date: number } {
+  const time = (d.getHours() << 11) | (d.getMinutes() << 5) | Math.floor(d.getSeconds() / 2);
+  const date = ((Math.max(1980, d.getFullYear()) - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+  return { time, date };
+}
+type ZipEntry = { name: string; data: Uint8Array };
+function buildZip(entries: ZipEntry[]): Uint8Array {
+  const enc = new TextEncoder();
+  const chunks: Uint8Array[] = [];
+  const central: Uint8Array[] = [];
+  let offset = 0;
+  const { time, date } = dosTime(new Date());
+  for (const e of entries) {
+    const nameBytes = enc.encode(e.name);
+    const crc = crc32(e.data);
+    // 已压缩的媒体/压缩包用 store，其余 deflate；deflate 更大也回退 store
+    let method = 0;
+    let payload: Uint8Array = e.data;
+    if (!/\.(zip|rar|7z|gz|jpg|jpeg|png|gif|webp|mp4|mov|mkv|mp3|m4a|heic|heif|avif|pdf)$/i.test(e.name) && e.data.length > 64) {
+      const def = new Uint8Array(deflateRawSync(e.data, { level: 6 }));
+      if (def.length < e.data.length) { method = 8; payload = def; }
+    }
+    const local = new DataView(new ArrayBuffer(30));
+    local.setUint32(0, 0x04034b50, true);
+    local.setUint16(4, 20, true);
+    local.setUint16(6, 0x0800, true); // UTF-8 文件名
+    local.setUint16(8, method, true);
+    local.setUint16(10, time, true);
+    local.setUint16(12, date, true);
+    local.setUint32(14, crc, true);
+    local.setUint32(18, payload.length, true);
+    local.setUint32(22, e.data.length, true);
+    local.setUint16(26, nameBytes.length, true);
+    chunks.push(new Uint8Array(local.buffer), nameBytes, payload);
+    const cen = new DataView(new ArrayBuffer(46));
+    cen.setUint32(0, 0x02014b50, true);
+    cen.setUint16(4, 20, true);
+    cen.setUint16(6, 20, true);
+    cen.setUint16(8, 0x0800, true);
+    cen.setUint16(10, method, true);
+    cen.setUint16(12, time, true);
+    cen.setUint16(14, date, true);
+    cen.setUint32(16, crc, true);
+    cen.setUint32(20, payload.length, true);
+    cen.setUint32(24, e.data.length, true);
+    cen.setUint16(28, nameBytes.length, true);
+    cen.setUint32(42, offset, true);
+    central.push(new Uint8Array(cen.buffer), nameBytes);
+    offset += 30 + nameBytes.length + payload.length;
+  }
+  let cenSize = 0;
+  for (const c of central) cenSize += c.length;
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, entries.length, true);
+  end.setUint16(10, entries.length, true);
+  end.setUint32(12, cenSize, true);
+  end.setUint32(16, offset, true);
+  const all = [...chunks, ...central, new Uint8Array(end.buffer)];
+  let total = 0;
+  for (const c of all) total += c.length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of all) { out.set(c, off); off += c.length; }
+  return out;
+}
+function parseZip(data: Uint8Array): ZipEntry[] {
+  if (data.length < 22) throw new Error("不是有效的 ZIP 文件");
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  let eocd = -1;
+  for (let i = data.length - 22; i >= Math.max(0, data.length - 22 - 65536); i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error("不是有效的 ZIP 文件（找不到目录）");
+  const count = dv.getUint16(eocd + 10, true);
+  const cenOff = dv.getUint32(eocd + 16, true);
+  if (count === 0xffff || cenOff === 0xffffffff) throw new Error("ZIP64 大文件暂不支持解压");
+  if (count > ZIP_MAX_COUNT) throw new Error("压缩包里文件太多（超过 " + ZIP_MAX_COUNT + " 个），未解压");
+  const dec = new TextDecoder();
+  const out: ZipEntry[] = [];
+  let p = cenOff;
+  let totalOut = 0;
+  for (let i = 0; i < count; i++) {
+    if (p + 46 > data.length || dv.getUint32(p, true) !== 0x02014b50) throw new Error("ZIP 目录损坏");
+    const flags = dv.getUint16(p + 8, true);
+    const method = dv.getUint16(p + 10, true);
+    const crc = dv.getUint32(p + 16, true);
+    const compSize = dv.getUint32(p + 20, true);
+    const rawSize = dv.getUint32(p + 24, true);
+    const nameLen = dv.getUint16(p + 28, true);
+    const extraLen = dv.getUint16(p + 30, true);
+    const commentLen = dv.getUint16(p + 32, true);
+    const localOff = dv.getUint32(p + 42, true);
+    const rawName = dec.decode(data.subarray(p + 46, p + 46 + nameLen));
+    p += 46 + nameLen + extraLen + commentLen;
+    if (flags & 1) throw new Error("加密的 ZIP 暂不支持解压");
+    if (compSize === 0xffffffff || rawSize === 0xffffffff) throw new Error("ZIP64 大文件暂不支持解压");
+    // 防 zip slip：只取文件名部分，子目录拍平，.. / 绝对路径全部丢弃
+    const base = rawName.replace(/\\/g, "/").split("/").filter((s) => s && s !== "." && s !== "..").pop() || "";
+    if (!base || rawName.endsWith("/") || rawName.startsWith("__MACOSX/")) continue;
+    totalOut += rawSize;
+    if (totalOut > ZIP_MAX_TOTAL) throw new Error("解压后总大小超过 200MB 上限，未解压");
+    if (localOff + 30 > data.length || dv.getUint32(localOff, true) !== 0x04034b50) throw new Error("ZIP 内容损坏");
+    const lNameLen = dv.getUint16(localOff + 26, true);
+    const lExtraLen = dv.getUint16(localOff + 28, true);
+    const start = localOff + 30 + lNameLen + lExtraLen;
+    const comp = data.subarray(start, start + compSize);
+    if (comp.length !== compSize) throw new Error("ZIP 内容损坏（截断）");
+    let raw: Uint8Array;
+    if (method === 0) raw = new Uint8Array(comp);
+    else if (method === 8) {
+      try { raw = new Uint8Array(inflateRawSync(comp, { maxOutputLength: ZIP_MAX_TOTAL })); }
+      catch { throw new Error("ZIP 解压失败（数据损坏或过大）"); }
+    } else throw new Error("ZIP 压缩方式不支持（method " + method + "）");
+    if (raw.length !== rawSize) throw new Error("ZIP 内容损坏（大小不符）");
+    if (crc32(raw) !== crc) throw new Error("ZIP 校验失败（文件损坏）");
+    out.push({ name: base.slice(0, 255), data: raw });
+  }
+  if (!out.length) throw new Error("压缩包里没有可解压的文件");
+  return out;
+}
+function dedupeName(name: string, used: Set<string>): string {
+  if (!used.has(name)) { used.add(name); return name; }
+  const dot = name.lastIndexOf(".");
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : "";
+  for (let i = 2; ; i++) {
+    const cand = stem + " (" + i + ")" + ext;
+    if (!used.has(cand)) { used.add(cand); return cand; }
+  }
+}
+async function handleZipCreate(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as {
+    fileIds?: string[]; folderId?: string; name?: string; destFolder?: string;
+  };
+  let rows: FileRow[] = [];
+  let zipName = (body.name ?? "").trim().slice(0, 200);
+  let dest: string | null = null;
+  if (body.folderId) {
+    const folder = await getFolder(body.folderId.trim());
+    if (!folder) return Response.json({ error: "文件夹不存在" }, { status: 404 });
+    if (folder.pw_hash && !unlockedIds(req, [folder]).has(folder.id))
+      return Response.json({ error: "这个文件夹已上锁，先解锁再压缩" }, { status: 403 });
+    rows = (await sql`
+      SELECT id, name, mime, size, created_at, fav, deleted_at, folder, parts FROM file_meta
+      WHERE folder = ${folder.id} AND deleted_at IS NULL ORDER BY created_at ASC
+    `) as FileRow[];
+    if (!zipName) zipName = folder.name + ".zip";
+    dest = null; // 文件夹压缩包放「未分类」
+  } else {
+    const ids = Array.isArray(body.fileIds) ? body.fileIds.slice(0, ZIP_MAX_COUNT + 1) : [];
+    if (!ids.length) return Response.json({ error: "先选要压缩的文件" }, { status: 400 });
+    for (const id of ids) {
+      const row = await getFileRow(String(id).trim());
+      if (!row) return Response.json({ error: "有文件不存在，未压缩" }, { status: 404 });
+      if (await fileLockedFor(req, row.id))
+        return Response.json({ error: "有文件在上锁文件夹里，先解锁再压缩" }, { status: 403 });
+      rows.push(row);
+    }
+    const target = await resolveTargetFolder(req, body.destFolder ?? rows[0]!.folder ?? "");
+    if ("error" in target) return Response.json({ error: target.error }, { status: target.status });
+    dest = target.folder;
+    if (!zipName) {
+      zipName = rows.length === 1
+        ? rows[0]!.name.replace(/\.[^.]+$/, "") + ".zip"
+        : "压缩包.zip";
+    }
+  }
+  if (!rows.length) return Response.json({ error: "没有可压缩的文件" }, { status: 400 });
+  if (rows.length > ZIP_MAX_COUNT)
+    return Response.json({ error: "文件太多（超过 " + ZIP_MAX_COUNT + " 个），未压缩" }, { status: 400 });
+  const totalSize = rows.reduce((s, r) => s + Number(r.size), 0);
+  if (totalSize > ZIP_MAX_TOTAL)
+    return Response.json({ error: "总大小 " + fmtSize(totalSize) + " 超过 200MB 上限，未压缩" }, { status: 400 });
+  if (!/\.zip$/i.test(zipName)) zipName += ".zip";
+  const used = new Set<string>();
+  const entries: ZipEntry[] = [];
+  try {
+    for (const r of rows) entries.push({ name: dedupeName(r.name, used), data: await readFileBytes(r) });
+    const zip = buildZip(entries);
+    const id = newId();
+    await putObject(id, zip, "application/zip");
+    try {
+      const ins = (await sql`
+        INSERT INTO file_meta (id, name, mime, size, folder, parts)
+        VALUES (${id}, ${zipName}, ${"application/zip"}, ${zip.length}, ${dest}, ${null})
+        RETURNING id, name, mime, size, created_at, fav, deleted_at, folder, parts
+      `) as FileRow[];
+      return Response.json({ ok: true, file: fileOut(ins[0]!) });
+    } catch (e) {
+      try { await s3.delete(id); } catch {}
+      throw e;
+    }
+  } catch (e) {
+    return Response.json({ error: "压缩失败：" + (e instanceof Error ? e.message : "稍后再试") }, { status: 500 });
+  }
+}
+async function handleZipExtract(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { fileId?: string };
+  const row = await getFileRow((body.fileId ?? "").trim());
+  if (!row) return Response.json({ error: "文件不存在" }, { status: 404 });
+  if (await fileLockedFor(req, row.id))
+    return Response.json({ error: "这个文件在上锁文件夹里，先解锁再操作" }, { status: 403 });
+  if (!/\.zip$/i.test(row.name))
+    return Response.json({ error: "只支持解压 ZIP，其他格式（rar/7z/tar 等）暂不支持" }, { status: 400 });
+  if (Number(row.size) > ZIP_MAX_TOTAL)
+    return Response.json({ error: "压缩包超过 200MB 上限，未解压" }, { status: 400 });
+  let entries: ZipEntry[];
+  try {
+    entries = parseZip(await readFileBytes(row));
+  } catch (e) {
+    return Response.json({ error: e instanceof Error ? e.message : "解压失败" }, { status: 400 });
+  }
+  const baseName = (row.name.replace(/\.zip$/i, "") || "解压文件").slice(0, 60);
+  const existing = await listFolders();
+  const usedFolder = new Set(existing.map((f) => f.name));
+  const folderName = dedupeName(baseName, usedFolder);
+  const folderId = newId();
+  await sql`INSERT INTO folders (id, name) VALUES (${folderId}, ${folderName})`;
+  const used = new Set<string>();
+  const done: FileRow[] = [];
+  try {
+    for (const e of entries) {
+      const id = newId();
+      const name = dedupeName(e.name, used);
+      await putObject(id, e.data, mimeOf(name, null));
+      const ins = (await sql`
+        INSERT INTO file_meta (id, name, mime, size, folder, parts)
+        VALUES (${id}, ${name}, ${mimeOf(name, null)}, ${e.data.length}, ${folderId}, ${null})
+        RETURNING id, name, mime, size, created_at, fav, deleted_at, folder, parts
+      `) as FileRow[];
+      done.push(ins[0]!);
+    }
+  } catch (e) {
+    for (const d of done) {
+      await sql`DELETE FROM file_meta WHERE id = ${d.id}`;
+      try { await s3.delete(d.id); } catch {}
+    }
+    await sql`DELETE FROM folders WHERE id = ${folderId}`;
+    return Response.json({ error: "解压失败，已回滚：" + (e instanceof Error ? e.message : "稍后再试") }, { status: 500 });
+  }
+  return Response.json({
+    ok: true,
+    folder: { id: folderId, name: folderName },
+    files: done.map(fileOut),
+  });
+}
+
 // ---------- 联系人备份 ----------
 type ContactRow = {
   id: string; name: string; phones: string; emails: string; org: string; note: string;
@@ -4130,6 +4598,11 @@ Bun.serve({
       if (req.method === "POST" && path === "/copy") return await handleCopy(req);
       if (req.method === "POST" && path === "/folder/copy") return await handleFolderCopy(req);
       if (req.method === "POST" && path === "/rename") return await handleRename(req);
+      if (req.method === "POST" && path === "/text/create") return await handleTextCreate(req);
+      if (req.method === "GET" && path.startsWith("/text/")) return await handleTextGet(req, path.slice(6));
+      if (req.method === "POST" && path === "/text/save") return await handleTextSave(req);
+      if (req.method === "POST" && path === "/zip/create") return await handleZipCreate(req);
+      if (req.method === "POST" && path === "/zip/extract") return await handleZipExtract(req);
       if (req.method === "GET" && path === "/contacts/list") return await handleContactsList();
       if (req.method === "POST" && path === "/contacts/save") return await handleContactSave(req);
       if (req.method === "POST" && path === "/contacts/delete") return await handleContactDelete(req);
