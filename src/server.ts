@@ -1099,7 +1099,23 @@ ${THEME_HEAD}
   .greet .usage { font-size: 13px; opacity: .95; margin: 16px 0 8px; }
   .usage-bar { height: 7px; border-radius: 99px; background: rgba(255,255,255,.28); overflow: hidden; }
   .usage-fill { height: 100%; border-radius: 99px; background: #fff; width: 0%; transition: width .5s; }
-  .sec-title { font-size: 16px; font-weight: 700; color: var(--text-strong); margin: 22px 2px 12px; display: flex; align-items: baseline; gap: 8px; }
+  .sortbar { display:flex; gap:7px; align-items:center; margin:14px 2px 4px; flex-wrap:wrap; }
+  .sortbar .sb-label { font-size:13px; color:var(--muted); }
+  .sortbar button { border:1px solid var(--border-soft); background:var(--card); color:var(--text); border-radius:999px; padding:6px 12px; font-size:13px; cursor:pointer; box-shadow:0 2px 8px var(--shadow-card); }
+  .sortbar button.on { background:var(--accent); color:#fff; border-color:transparent; font-weight:600; }
+  .sortbar .spacer { flex:1; }
+  .breakdown { margin-top:12px; }
+  .bd-bar { display:flex; height:10px; border-radius:999px; overflow:hidden; background:rgba(255,255,255,.25); }
+  .bd-bar span { display:block; height:100%; }
+  .bd-legend { display:flex; flex-wrap:wrap; gap:6px 14px; margin-top:8px; font-size:12.5px; opacity:.92; }
+  .bd-legend i { display:inline-block; width:9px; height:9px; border-radius:3px; margin-right:5px; }
+  .detail-grid { padding:6px 20px 20px; display:grid; gap:0; }
+  .detail-grid .dr { display:flex; justify-content:space-between; gap:18px; padding:10px 0; border-bottom:1px solid var(--border-soft); font-size:14px; }
+  .detail-grid .dr b { color:var(--muted); font-weight:500; flex-shrink:0; }
+  .detail-grid .dr span { text-align:right; word-break:break-all; }
+  .empty { line-height:1.8; }
+  .row, .tile, .folder-card { transition:transform .15s ease, box-shadow .15s ease; }
+  .sec-title { font-size: 16px; letter-spacing:.2px; font-weight: 700; color: var(--text-strong); margin: 22px 2px 12px; display: flex; align-items: baseline; gap: 8px; }
   .sec-title .more { margin-left: auto; font-size: 12.5px; color: var(--accent-text); cursor: pointer; font-weight: 500; }
   .quick { display: flex; gap: 8px; justify-content: space-between; padding: 4px 2px 2px; }
   .hidden-file { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; opacity: 0.01; z-index: -1; }
@@ -1290,6 +1306,7 @@ ${THEME_HEAD}
       </div>
       <div class="usage" id="greet-usage">正在统计…</div>
       <div class="usage-bar"><div class="usage-fill" id="greet-bar"></div></div>
+      <div class="breakdown" id="home-breakdown"></div>
     </div>
     <div class="quick">
       <label for="in-photo"><span class="qi">🖼️</span>上传照片</label>
@@ -1331,6 +1348,7 @@ ${THEME_HEAD}
       <div id="folders"></div>
     </div>
     <div id="drop" style="display:none"></div>
+    <div class="sortbar" id="sortbar" style="display:none"></div>
     <div id="list"></div>
   </section>
 
@@ -1349,6 +1367,10 @@ ${THEME_HEAD}
       <button type="button" class="menu-row" data-goto="dedupe"><span class="mi">🧹</span><span class="mt">文件去重<small>内容完全相同的文件分组清理，删到回收站</small></span><span class="chev">›</span></button>
       <button type="button" class="menu-row" data-goto="contacts"><span class="mi">📇</span><span class="mt">联系人<small>电话簿备份，导入 .vcf / 手动添加</small></span><span class="chev">›</span></button>
       <button type="button" class="menu-row" data-goto="vault"><span class="mi">🔐</span><span class="mt">密码保管器<small>端到端加密，服务器只存密文</small></span><span class="chev">›</span></button>
+    </div>
+    <div class="menu-card">
+      <div class="menu-row"><span class="mi">🧰</span><span class="mt">空间工具<small>大文件排行 · 空文件夹清理（上锁文件夹不参与）</small></span></div>
+      <div id="menu-tools" class="menu-sub" style="padding-left:18px"></div>
     </div>
     <div class="menu-card">
       <div class="menu-row"><span class="mi">🎨</span><span class="mt">主题风格<small>点选即切换，自动记住</small></span></div>
@@ -1417,6 +1439,7 @@ ${THEME_HEAD}
   <!-- 分类 / 标签列表 -->
   <section class="view" id="view-cat">
     <div class="page-title"><button type="button" class="back-btn" data-goto="home">‹</button><span id="cat-title">分类</span></div>
+    <div class="sortbar" id="sortbar-cat"></div>
     <div id="cat-list"></div>
   </section>
 
@@ -1434,7 +1457,7 @@ ${THEME_HEAD}
   <!-- 回收站 -->
   <section class="view" id="view-trash">
     <div class="page-title"><button type="button" class="back-btn" data-goto="menu">‹</button>回收站</div>
-    <div class="trash-note">删除的文件先放这里，可以恢复；彻底删除后就找不回来了。回收站里的文件仍占存储空间。</div>
+    <div class="trash-note" id="trash-note">删除的文件先放这里，可以恢复；彻底删除后就找不回来了。回收站里的文件仍占存储空间。</div>
     <div id="trash-list"></div>
   </section>
 
@@ -1510,6 +1533,57 @@ var viewList = [];
 var viewIdx = -1;
 var selectMode = false;
 var selected = {};
+var sortBy = 'time', sortAsc = false, viewMode = 'grid';
+try { sortBy = localStorage.getItem('drive-sort') || 'time'; sortAsc = localStorage.getItem('drive-sort-asc') === '1'; viewMode = localStorage.getItem('drive-view') || 'grid'; } catch (e) {}
+function sortFiles(list) {
+  var arr = list.slice();
+  arr.sort(function (a, b) {
+    var r = 0;
+    if (sortBy === 'name') r = a.name.localeCompare(b.name, 'zh');
+    else if (sortBy === 'size') r = a.size - b.size;
+    else if (sortBy === 'type') r = kind(a).localeCompare(kind(b)) || a.name.localeCompare(b.name, 'zh');
+    else r = a.created - b.created;
+    return sortAsc ? r : -r;
+  });
+  return arr;
+}
+function sortbarHtml() {
+  var opts = [['time','时间'],['name','名称'],['size','大小'],['type','类型']];
+  return '<span class="sb-label">排序</span>' + opts.map(function (o) {
+    return '<button type="button" data-sort="' + o[0] + '" class="' + (sortBy === o[0] ? 'on' : '') + '">' + o[1] + (sortBy === o[0] ? (sortAsc ? ' ↑' : ' ↓') : '') + '</button>';
+  }).join('') + '<span class="spacer"></span>' +
+  '<button type="button" data-viewmode="grid" class="' + (viewMode === 'grid' ? 'on' : '') + '">▦ 网格</button>' +
+  '<button type="button" data-viewmode="list" class="' + (viewMode === 'list' ? 'on' : '') + '">☰ 列表</button>';
+}
+function renderSortbars() {
+  var a = document.getElementById('sortbar'), b = document.getElementById('sortbar-cat');
+  if (a) { a.innerHTML = sortbarHtml(); a.style.display = (currentFolder || keyword) ? 'flex' : 'none'; }
+  if (b) b.innerHTML = sortbarHtml();
+}
+document.addEventListener('click', function (e) {
+  var sb = e.target.closest('[data-sort]');
+  if (sb) {
+    if (sortBy === sb.dataset.sort) sortAsc = !sortAsc; else { sortBy = sb.dataset.sort; sortAsc = sortBy === 'name' || sortBy === 'type'; }
+    try { localStorage.setItem('drive-sort', sortBy); localStorage.setItem('drive-sort-asc', sortAsc ? '1' : '0'); } catch (err) {}
+    renderAll(); return;
+  }
+  var vm = e.target.closest('[data-viewmode]');
+  if (vm) {
+    viewMode = vm.dataset.viewmode;
+    try { localStorage.setItem('drive-view', viewMode); } catch (err) {}
+    renderAll();
+  }
+});
+function listHtml(list) {
+  var sorted = sortFiles(list);
+  if (viewMode === 'list') return '<div class="rows">' + sorted.map(rowHtml).join('') + '</div>';
+  var media = sorted.filter(function (f) { var k = kind(f); return k === 'image' || k === 'video'; });
+  var others = sorted.filter(function (f) { var k = kind(f); return k !== 'image' && k !== 'video'; });
+  var h = '';
+  if (media.length) h += '<div class="grid">' + media.map(tileHtml).join('') + '</div>';
+  if (others.length) h += '<div class="rows">' + others.map(rowHtml).join('') + '</div>';
+  return h;
+}
 
 function kind(f) {
   var ext = (f.name.split('.').pop() || '').toLowerCase();
@@ -1592,8 +1666,57 @@ function renderStats() {
   var tc = trashFiles().length;
   document.getElementById('menu-trash').textContent =
     tc ? tc + ' 个文件 · ' + fmtSize(trashSize) : '空';
+  renderBreakdownTools();
 }
 
+function renderBreakdownTools() {
+  var act = publicFiles();
+  var cats = [['image','图片','#38bdf8'],['video','视频','#a78bfa'],['audio','音乐','#34d399'],['doc','文档','#fbbf24'],['other','其他','#94a3b8']];
+  var sums = {}; cats.forEach(function (c) { sums[c[0]] = 0; });
+  act.forEach(function (f) {
+    var k = kind(f);
+    var c = k === 'image' ? 'image' : k === 'video' ? 'video' : k === 'audio' ? 'audio'
+      : (k === 'pdf' || /\.(doc|docx|txt|md|xls|xlsx|csv|ppt|pptx)$/i.test(f.name)) ? 'doc' : 'other';
+    sums[c] += f.size;
+  });
+  var tot = cats.reduce(function (t, c) { return t + sums[c[0]]; }, 0);
+  var bd = document.getElementById('home-breakdown');
+  if (bd) {
+    bd.innerHTML = tot ? '<div class="bd-bar">' + cats.filter(function (c) { return sums[c[0]] > 0; }).map(function (c) {
+        return '<span style="width:' + Math.max(1.5, sums[c[0]] / tot * 100) + '%;background:' + c[2] + '"></span>';
+      }).join('') + '</div><div class="bd-legend">' + cats.filter(function (c) { return sums[c[0]] > 0; }).map(function (c) {
+        return '<span><i style="background:' + c[2] + '"></i>' + c[1] + ' ' + fmtSize(sums[c[0]]) + '（' + Math.round(sums[c[0]] / tot * 100) + '%）</span>';
+      }).join('') + '</div>' : '';
+  }
+  var tools = document.getElementById('menu-tools');
+  if (tools) {
+    var big = act.slice().sort(function (a, b) { return b.size - a.size; }).slice(0, 10);
+    var emptyFolders = FOLDERS.filter(function (fo) { return !fo.locked && fo.count === 0; });
+    tools.innerHTML =
+      '<div style="font-weight:600;margin:4px 0 8px">📦 大文件排行（前 10）</div>' +
+      (big.length ? big.map(function (f, i) {
+        return '<div style="display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid var(--border-soft);font-size:13.5px">' +
+          '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + (i + 1) + '. ' + esc(f.name) + ' <small style="color:var(--faint)">' + esc(locName(f)) + '</small></span>' +
+          '<b style="flex-shrink:0">' + fmtSize(f.size) + '</b></div>';
+      }).join('') : '<div style="color:var(--faint);font-size:13px">还没有文件</div>') +
+      '<div style="font-weight:600;margin:16px 0 8px">📂 空文件夹（' + emptyFolders.length + ' 个）</div>' +
+      (emptyFolders.length
+        ? '<div style="font-size:13.5px;line-height:1.9">' + emptyFolders.map(function (fo) { return esc(fo.name); }).join('、') + '</div>' +
+          '<button type="button" class="tool-btn" id="clean-empty" style="margin-top:8px">清理这 ' + emptyFolders.length + ' 个空文件夹</button>'
+        : '<div style="color:var(--faint);font-size:13px">没有空文件夹，很整齐 ✨</div>');
+    var ce = document.getElementById('clean-empty');
+    if (ce) ce.addEventListener('click', async function () {
+      if (!confirm('删除这 ' + emptyFolders.length + ' 个空文件夹？里面没有文件，不影响任何文件。')) return;
+      var ok = 0;
+      for (var i = 0; i < emptyFolders.length; i++) {
+        try { await folderApi('/folder/delete', { id: emptyFolders[i].id }); ok++; } catch (e) {}
+      }
+      FOLDERS = FOLDERS.filter(function (fo) { return emptyFolders.indexOf(fo) < 0; });
+      toast('已清理 ' + ok + ' 个空文件夹');
+      renderAll();
+    });
+  }
+}
 function selCls(f) { return (selectMode && selected[f.id]) ? ' selected' : ''; }
 function tileHtml(f) {
   var k = kind(f);
@@ -1626,6 +1749,7 @@ function rowHtml(f) {
 function tagStr(f) { return (f.tags && f.tags.length) ? ' · 🏷️ ' + esc(f.tags.join(' / ')) : ''; }
 function locName(f) { var fo = f.folder && folderById(f.folder); return fo ? '📁 ' + fo.name : '📂 未分类'; }
 function render() {
+  renderSortbars();
   renderStats();
   renderFolders();
   var box = document.getElementById('list');
@@ -1648,10 +1772,7 @@ function render() {
   var html = keyword
     ? '<div class="month">搜索结果<span class="cnt">' + list.length + ' 个 · 点文件打开，··· 里可定位/复制/剪切</span></div>'
     : '';
-  var media = list.filter(function (f) { var k = kind(f); return k === 'image' || k === 'video'; });
-  var others = list.filter(function (f) { var k = kind(f); return k !== 'image' && k !== 'video'; });
-  if (media.length) html += '<div class="grid">' + media.map(tileHtml).join('') + '</div>';
-  if (others.length) html += '<div class="rows">' + others.map(rowHtml).join('') + '</div>';
+  html += listHtml(list);
   box.innerHTML = html;
 }
 
@@ -1747,6 +1868,30 @@ document.getElementById('v-stage').addEventListener('touchend', function (e) {
 // ---------- MEGA 式 ··· 操作面板 + 长按多选 ----------
 var actFile = null;
 function fileById(id) { return FILES.find(function (x) { return x.id === id; }); }
+function showDetail(f) {
+  var fo = f.folder && folderById(f.folder);
+  var ext = (f.name.split('.').pop() || '').toUpperCase();
+  var d = new Date(f.created);
+  var when = d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate() + ' ' +
+    String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  var rows = [
+    ['大小', fmtSize(f.size) + '（' + f.size.toLocaleString() + ' 字节）'],
+    ['类型', (ext ? ext + ' · ' : '') + (f.mime || kind(f))],
+    ['上传时间', when],
+    ['所在位置', fo ? '📁 ' + fo.name : '📂 未分类'],
+    ['收藏', f.fav ? '⭐ 已收藏' : '未收藏'],
+    ['标签', (f.tags && f.tags.length) ? f.tags.join(' / ') : '无'],
+  ];
+  if (f.chunked) rows.push(['保存方式', '分片大文件（下载时拼回）']);
+  if (f.deleted) rows.push(['状态', '在回收站 · ' + fmtDate(f.deleted) + ' 删除']);
+  document.getElementById('act-body').innerHTML =
+    '<div class="act-head"><div class="act-name">' + icon(f) + ' ' + esc(f.name) + '</div>' +
+    '<div class="act-sub">文件详情</div></div><div class="detail-grid">' +
+    rows.map(function (r) { return '<div class="dr"><b>' + r[0] + '</b><span>' + esc(r[1]) + '</span></div>'; }).join('') +
+    '</div>';
+  document.getElementById('act-mask').classList.add('open');
+  document.getElementById('act-sheet').classList.add('open');
+}
 function openActionSheet(f) {
   actFile = f;
   var k = kind(f);
@@ -1807,13 +1952,7 @@ document.getElementById('act-body').addEventListener('click', function (e) {
   if (!btn || !actFile) return;
   var f = actFile, act = btn.dataset.act;
   closeActionSheet();
-  if (act === 'info') {
-    var fo = f.folder && folderById(f.folder);
-    alert('名称：' + f.name + '\\n大小：' + fmtSize(f.size) + '\\n类型：' + (f.mime || kind(f)) +
-      '\\n上传：' + fmtDate(f.created) + '\\n位置：' + (fo ? fo.name : '根目录') +
-      (f.deleted ? '\\n状态：在回收站（' + fmtDate(f.deleted) + ' 删除）' : '') +
-      (f.fav ? '\\n⭐ 已收藏' : '') + ((f.tags && f.tags.length) ? '\\n🏷️ 标签：' + f.tags.join(' / ') : ''));
-  }
+  if (act === 'info') { showDetail(f); }
   else if (act === 'select') enterSelect(f.id);
   else if (act === 'fav') toggleFav(f);
   else if (act === 'save') saveToPhotos(f);
@@ -1965,7 +2104,7 @@ function updateBatchBar() {
   var inTrash = list.length && list.every(function (f) { return f.deleted; });
   var ops = inTrash
     ? [['restore', '恢复'], ['download', '下载'], ['purge', '彻底删除', 1]]
-    : [['download', '下载'], ['copy', '复制'], ['move', '剪切'], ['zip', '压缩'], ['fav', '收藏'], ['delete', '删除', 1]];
+    : [['download', '下载'], ['copy', '复制'], ['move', '剪切'], ['zip', '压缩'], ['batchrename', '批量改名'], ['fav', '收藏'], ['delete', '删除', 1]];
   document.getElementById('batch-ops').innerHTML = ops.map(function (o) {
     return '<button type="button" class="' + (o[2] ? 'danger' : '') + '" data-batch="' + o[0] + '">' + o[1] + '</button>';
   }).join('');
@@ -1994,6 +2133,20 @@ document.getElementById('batch-ops').addEventListener('click', async function (e
     openPosSheet('move', null, null, list);
   } else if (act === 'copy') {
     openPosSheet('copy', null, null, list);
+  } else if (act === 'batchrename') {
+    var prefix = prompt('批量重命名：输入统一前缀（后面自动加 01、02…，保留原扩展名）', '');
+    if (prefix === null) return;
+    prefix = prefix.trim();
+    if (!prefix) { toast('前缀不能为空'); return; }
+    if (!confirm('把选中的 ' + list.length + ' 个文件改名为「' + prefix + '01、' + prefix + '02…」？')) return;
+    var sorted = sortFiles(list), okR = 0;
+    for (var ri = 0; ri < sorted.length; ri++) {
+      var m = sorted[ri].name.match(/\.[^.]+$/);
+      var nn = prefix + String(ri + 1).padStart(2, '0') + (m ? m[0] : '');
+      try { await folderApi('/rename', { fileId: sorted[ri].id, name: nn }); sorted[ri].name = nn; okR++; } catch (err) {}
+    }
+    toast('已批量重命名 ' + okR + ' 个');
+    exitSelect(); renderAll();
   } else if (act === 'zip') {
     zipFilesFlow(list);
   } else if (act === 'fav') {
@@ -2905,11 +3058,8 @@ function renderListView() {
     box.innerHTML = '<div class="empty"><div class="big">📂</div>这里还没有文件</div>';
     return;
   }
-  var media = list.filter(function (f) { var k = kind(f); return k === 'image' || k === 'video'; });
-  var others = list.filter(function (f) { var k = kind(f); return k !== 'image' && k !== 'video'; });
   var html = '<div class="month">共 ' + list.length + ' 个<span class="cnt">跨文件夹 · 点文件打开，··· 里可定位/打标签</span></div>';
-  if (media.length) html += '<div class="grid">' + media.map(tileHtml).join('') + '</div>';
-  if (others.length) html += '<div class="rows">' + others.map(rowHtml).join('') + '</div>';
+  html += listHtml(list);
   box.innerHTML = html;
 }
 document.addEventListener('click', function (e) {
@@ -3045,6 +3195,22 @@ function renderTrash() {
     box.innerHTML = '<div class="empty"><div class="big">🗑️</div>回收站是空的</div>';
     return;
   }
+  var old = trash.filter(function (f) { return Date.now() - f.deleted > 30 * 86400000; });
+  var note = document.getElementById('trash-note');
+  if (note) note.innerHTML = '删除的文件先放这里，可以恢复；彻底删除后就找不回来了。回收站里的文件仍占存储空间。' +
+    (old.length ? '<br><b>⏰ 有 ' + old.length + ' 个文件删除超过 30 天（共 ' + fmtSize(old.reduce(function (t, f) { return t + f.size; }, 0)) + '），确认不要了可一键彻底删除：</b> ' +
+      '<button type="button" class="tool-btn" id="purge-old" style="margin-top:6px">彻底删除这 ' + old.length + ' 个</button>' : '');
+  var po = document.getElementById('purge-old');
+  if (po) po.addEventListener('click', async function () {
+    if (!confirm('彻底删除这 ' + old.length + ' 个超过 30 天的文件？找不回来了。')) return;
+    var ids = {};
+    for (var i = 0; i < old.length; i++) {
+      try { var r = await fetch('/purge/' + old[i].id, { method: 'POST' }); if (r.ok) ids[old[i].id] = true; } catch (e) {}
+    }
+    FILES = FILES.filter(function (f) { return !ids[f.id]; });
+    toast('已彻底删除 ' + Object.keys(ids).length + ' 个');
+    renderAll();
+  });
   box.innerHTML = '<div class="rows">' + trash.map(function (f) {
     var k = kind(f);
     var openable = (k !== 'file');
