@@ -48,6 +48,9 @@ await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS folder TEXT`;
 await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS parts TEXT`;
 // 标签：JSON 数组文本，旧文件默认无标签，兼容加列零迁移。
 await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS tags TEXT NOT NULL DEFAULT '[]'`;
+// 存储仓库：local=Prisma 桶（旧文件默认），blomp=Blomp S3；enc_meta 非空=浏览器端到端加密的密文
+await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS storage TEXT NOT NULL DEFAULT 'local'`;
+await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS enc_meta TEXT`;
 await sql`
   CREATE TABLE IF NOT EXISTS folders (
     id TEXT PRIMARY KEY,
@@ -149,11 +152,12 @@ const ID_RE = /^[a-z0-9]{1,64}$/;
 type FileRow = {
   id: string; name: string; mime: string; size: number; created_at: string;
   fav: boolean; deleted_at: string | null; folder: string | null; parts: string | null; tags: string;
+  storage?: string; enc_meta?: string | null;
 };
 
 async function listFiles(): Promise<FileRow[]> {
   return (await sql`
-    SELECT id, name, mime, size, created_at, fav, deleted_at, folder, parts, tags FROM file_meta ORDER BY created_at DESC
+    SELECT id, name, mime, size, created_at, fav, deleted_at, folder, parts, tags, storage, enc_meta FROM file_meta ORDER BY created_at DESC
   `) as FileRow[];
 }
 
@@ -263,6 +267,154 @@ async function resolveTargetFolder(req: Request, raw: unknown): Promise<{ folder
   return { folder: id };
 }
 
+
+// ---------- Blomp 存储仓库（S3 兼容，path-style，SigV4 手写签名无新依赖）----------
+// 配置（含密钥）用登录密码哈希派生密钥 AES-GCM 加密后存 site_config，页面只回显尾号。
+// 文件本体在 Blomp，下载/预览一律经本服务端代理（登录后、Range 流式），不发直链、无分享链接。
+type BlompCfg = { endpoint: string; region: string; bucket: string; accessKey: string; secretKey: string };
+const BLOMP_MAX = 5 * 1024 * 1024 * 1024; // Blomp 单对象上限约 5GB
+async function cfgKey(): Promise<CryptoKey> {
+  const raw = new Bun.CryptoHasher("sha256").update(`storage-config:v1:${adminPwHash}`).digest();
+  return crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
+}
+async function loadBlompCfg(): Promise<BlompCfg | null> {
+  try {
+    const rows = (await sql`SELECT value FROM site_config WHERE key = 'blomp_config_enc'`) as { value: string }[];
+    if (!rows.length || !rows[0]!.value) return null;
+    const [ivB64, ctB64] = rows[0]!.value.split(".");
+    const pt = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: Buffer.from(ivB64!, "base64") }, await cfgKey(), Buffer.from(ctB64!, "base64"));
+    const c = JSON.parse(new TextDecoder().decode(pt)) as BlompCfg;
+    return c.bucket && c.accessKey && c.secretKey ? c : null;
+  } catch { return null; }
+}
+async function saveBlompCfg(c: BlompCfg): Promise<void> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await cfgKey(),
+    new TextEncoder().encode(JSON.stringify(c)));
+  const v = Buffer.from(iv).toString("base64") + "." + Buffer.from(ct).toString("base64");
+  await sql`INSERT INTO site_config (key, value) VALUES ('blomp_config_enc', ${v})
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+}
+function blompMasked(c: BlompCfg | null) {
+  return c ? { configured: true, endpoint: c.endpoint, region: c.region, bucket: c.bucket,
+    accessKeyTail: c.accessKey.slice(-4), secretSet: true }
+    : { configured: false, endpoint: "https://storage.blomp.com", region: "us-east-1", bucket: "",
+        accessKeyTail: "", secretSet: false };
+}
+function sha256hex(data: string): string {
+  return new Bun.CryptoHasher("sha256").update(data).digest("hex");
+}
+function hmac(key: Uint8Array | string, data: string): Uint8Array {
+  return new Bun.CryptoHasher("sha256", key as never).update(data).digest() as unknown as Uint8Array;
+}
+function amzDates() {
+  const iso = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+  return { amz: iso, day: iso.slice(0, 8) };
+}
+function blompPath(c: BlompCfg, key: string): string {
+  const enc = (x: string) => encodeURIComponent(x).replace(/[!'()*]/g, (ch) => "%" + ch.charCodeAt(0).toString(16).toUpperCase());
+  return "/" + enc(c.bucket) + (key ? "/" + key.split("/").map(enc).join("/") : "");
+}
+function blompSignKey(c: BlompCfg, day: string): Uint8Array {
+  let k: Uint8Array = hmac("AWS4" + c.secretKey, day);
+  k = hmac(k, c.region); k = hmac(k, "s3"); k = hmac(k, "aws4_request");
+  return k;
+}
+async function blompFetch(c: BlompCfg, method: string, key: string,
+  opts: { body?: BodyInit | null; headers?: Record<string, string>; range?: string | null } = {}): Promise<Response> {
+  const { amz, day } = amzDates();
+  const url = new URL(c.endpoint.replace(/\/$/, "") + blompPath(c, key));
+  const headers: Record<string, string> = {
+    ...(opts.headers ?? {}),
+    "x-amz-content-sha256": "UNSIGNED-PAYLOAD", "x-amz-date": amz,
+  };
+  if (opts.range) headers["range"] = opts.range;
+  const signedNames = ["host", ...Object.keys(headers).map((h) => h.toLowerCase())].sort();
+  const canonHeaders = signedNames.map((h) => `${h}:${h === "host" ? url.host : headers[Object.keys(headers).find((k) => k.toLowerCase() === h)!]!.trim()}\n`).join("");
+  const canon = [method, url.pathname, "", canonHeaders, signedNames.join(";"), "UNSIGNED-PAYLOAD"].join("\n");
+  const scope = `${day}/${c.region}/s3/aws4_request`;
+  const toSign = ["AWS4-HMAC-SHA256", amz, scope, sha256hex(canon)].join("\n");
+  const sig = Buffer.from(hmac(blompSignKey(c, day), toSign)).toString("hex");
+  headers["authorization"] = `AWS4-HMAC-SHA256 Credential=${c.accessKey}/${scope}, SignedHeaders=${signedNames.join(";")}, Signature=${sig}`;
+  return fetch(url, { method, headers, body: opts.body ?? undefined,
+    // @ts-ignore 流式请求体需要 duplex
+    duplex: opts.body && typeof opts.body === "object" && "pipeThrough" in (opts.body as object) ? "half" : undefined });
+}
+function blompPresign(c: BlompCfg, method: string, key: string, expiresIn = 3600): string {
+  const { amz, day } = amzDates();
+  const url = new URL(c.endpoint.replace(/\/$/, "") + blompPath(c, key));
+  const scope = `${day}/${c.region}/s3/aws4_request`;
+  const q = new URLSearchParams({
+    "X-Amz-Algorithm": "AWS4-HMAC-SHA256", "X-Amz-Credential": `${c.accessKey}/${scope}`,
+    "X-Amz-Date": amz, "X-Amz-Expires": String(expiresIn), "X-Amz-SignedHeaders": "host",
+  });
+  const canon = [method, url.pathname, q.toString(), `host:${url.host}\n`, "host", "UNSIGNED-PAYLOAD"].join("\n");
+  const toSign = ["AWS4-HMAC-SHA256", amz, scope, sha256hex(canon)].join("\n");
+  q.set("X-Amz-Signature", Buffer.from(hmac(blompSignKey(c, day), toSign)).toString("hex"));
+  return url.origin + url.pathname + "?" + q.toString();
+}
+async function blompHead(c: BlompCfg, key: string): Promise<{ ok: boolean; size: number; status: number }> {
+  const r = await blompFetch(c, "HEAD", key);
+  return { ok: r.ok, size: Number(r.headers.get("content-length") || 0), status: r.status };
+}
+async function blompDelete(key: string): Promise<void> {
+  const c = await loadBlompCfg();
+  if (!c) throw new Error("Blomp 仓库未配置，无法删除该文件");
+  const r = await blompFetch(c, "DELETE", key);
+  if (!r.ok && r.status !== 404) throw new Error("Blomp 删除失败（" + r.status + "）");
+}
+function parseBlompBody(body: Record<string, unknown>, old: BlompCfg | null): BlompCfg | { error: string } {
+  const endpoint = String(body.endpoint ?? old?.endpoint ?? "https://storage.blomp.com").trim().replace(/\/$/, "");
+  const region = String(body.region ?? old?.region ?? "us-east-1").trim() || "us-east-1";
+  const bucket = String(body.bucket ?? old?.bucket ?? "").trim();
+  const accessKey = String(body.accessKey ?? "").trim() || old?.accessKey || "";
+  const secretKey = String(body.secretKey ?? "").trim() || old?.secretKey || "";
+  let u: URL;
+  try { u = new URL(endpoint); } catch { return { error: "Endpoint 不是有效网址，检查后重试" }; }
+  if (u.protocol !== "https:") return { error: "Endpoint 必须以 https:// 开头" };
+  if (!bucket) return { error: "还没填 Bucket 名称" };
+  if (!accessKey || !secretKey) return { error: "还没填 Access Key / Secret Key" };
+  return { endpoint, region, bucket, accessKey, secretKey };
+}
+async function blompTest(c: BlompCfg): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const r = await blompFetch(c, "HEAD", "");
+    if (r.ok) return { ok: true };
+    if (r.status === 403) return { ok: false, error: "Blomp 拒绝访问（403）：多半是 Key 不对或 Bucket 名不对，核对后重试" };
+    if (r.status === 404) return { ok: false, error: "找不到这个 Bucket（404）：核对 Bucket 名称后重试" };
+    return { ok: false, error: "连接失败（" + r.status + "），稍后再试" };
+  } catch { return { ok: false, error: "连不上 Blomp，检查 Endpoint 和网络后重试" }; }
+}
+async function handleStorageConfigGet(): Promise<Response> {
+  return Response.json({ ok: true, blomp: blompMasked(await loadBlompCfg()) });
+}
+async function handleStorageConfigSave(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+  const old = await loadBlompCfg();
+  const parsed = parseBlompBody(body, old);
+  if ("error" in parsed) return Response.json({ error: parsed.error }, { status: 400 });
+  await saveBlompCfg(parsed);
+  return Response.json({ ok: true, blomp: blompMasked(parsed) });
+}
+async function handleStorageTest(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+  const old = await loadBlompCfg();
+  const parsed = parseBlompBody(body, old);
+  if ("error" in parsed) return Response.json({ error: parsed.error }, { status: 400 });
+  const t = await blompTest(parsed);
+  if (!t.ok) return Response.json({ error: t.error }, { status: 400 });
+  return Response.json({ ok: true, message: "连接成功，Bucket 可访问" });
+}
+function parseEncMeta(raw: unknown): string | null {
+  if (!raw) return null;
+  try {
+    const o = (typeof raw === "string" ? JSON.parse(raw) : raw) as Record<string, unknown>;
+    const salt = String(o.salt ?? ""), iv = String(o.iv ?? "");
+    if (!/^[A-Za-z0-9+/=]{8,64}$/.test(salt) || !/^[A-Za-z0-9+/=]{8,64}$/.test(iv)) return null;
+    return JSON.stringify({ v: 1, salt, iv, iter: Math.min(600000, Math.max(50000, Number(o.iter ?? 210000))) });
+  } catch { return null; }
+}
 
 // ---------- 桌面图标（512x512 蓝紫渐变白云，base64 内嵌，部署不依赖外部文件） ----------
 const ICON_B64 =
@@ -729,7 +881,9 @@ async function handleChangePassword(req: Request): Promise<Response> {
   const newPw = String(form?.get("new") ?? "");
   if (hashPassword(oldPw) !== adminPwHash) return Response.redirect(new URL("/?pwerr=1", req.url), 303);
   if (newPw.length < 6) return Response.redirect(new URL("/?pwshort=1", req.url), 303);
+  const blompCfgBefore = await loadBlompCfg(); // 配置加密绑旧密码哈希，改密后用新哈希重加密
   adminPwHash = hashPassword(newPw);
+  if (blompCfgBefore) { try { await saveBlompCfg(blompCfgBefore); } catch {} }
   await sql`INSERT INTO site_config (key, value) VALUES ('admin_password', ${adminPwHash}) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
   return new Response(null, { status: 303, headers: { location: "/?pwok=1", "set-cookie": sessionCookie(req) } });
 }
@@ -752,6 +906,9 @@ async function renderHome(req: Request, url: URL): Promise<Response> {
     folder: f.folder || "",
     chunked: !!parseParts(f.parts),
     tags: parseTags(f.tags),
+    storage: f.storage === "blomp" ? "blomp" : "local",
+    enc: !!f.enc_meta,
+    encMeta: f.enc_meta ? JSON.parse(f.enc_meta) : null,
   }));
   // 文件夹卡片要显示文件数/大小（含上锁文件夹，只给汇总不给文件明细；回收站不计入）
   const folderData = folders.map((fo) => {
@@ -766,6 +923,7 @@ async function renderHome(req: Request, url: URL): Promise<Response> {
     };
   });
   // 嵌入 JSON 时转义 </script> 等危险序列，文件名再怪也冲不破页面
+  const repoJson = JSON.stringify(blompMasked(await loadBlompCfg())).replace(/</g, "\\u003c");
   const dataJson = JSON.stringify(data).replace(/</g, "\\u003c");
   const foldersJson = JSON.stringify(folderData).replace(/</g, "\\u003c");
   const banner = url.searchParams.has("pwok")
@@ -992,6 +1150,26 @@ ${THEME_HEAD}
   .row .mini { flex: none; padding: 7px 16px; border-radius: 999px; }
   .empty { text-align: center; color: var(--faint2); padding: 52px 0; font-size: 14px; line-height: 2; }
   .empty .big { font-size: 44px; }
+  .repo-tag { display:inline-block; font-size:10.5px; line-height:1.5; padding:0 6px; border-radius:99px; margin-left:5px; vertical-align:1px; border:1px solid var(--border); color:var(--muted); background:var(--mini-bg); }
+  .repo-tag.blomp { color:var(--accent-text); border-color:var(--accent-border); }
+  .repo-tag.enc { color:#b45309; border-color:#fcd34d; background:#fffbeb; }
+  .repo-chips { display:flex; gap:7px; flex-wrap:wrap; margin:0 0 12px; }
+  .repo-chips button { border:1px solid var(--border); background:var(--card-soft); border-radius:999px; padding:6px 14px; font-size:12.5px; cursor:pointer; color:var(--text-soft); line-height:1.6; }
+  .repo-chips button.on { background:var(--grad-tab); color:#fff; border-color:transparent; font-weight:600; }
+  .pos-repo { padding:4px 6px 10px; border-bottom:1px solid var(--border-soft); margin-bottom:8px; line-height:1.75; }
+  .pos-repo .pr-title { font-size:12.5px; color:var(--faint); margin-bottom:6px; }
+  .pos-repo .seg { display:flex; gap:7px; }
+  .pos-repo .seg button { flex:1; border:1px solid var(--border); background:var(--mini-bg); border-radius:12px; padding:9px 4px; font-size:13px; cursor:pointer; color:var(--text-soft); line-height:1.5; }
+  .pos-repo .seg button small { display:block; font-size:11px; color:var(--faint); }
+  .pos-repo .seg button.on { border-color:var(--accent-text); color:var(--accent-text); font-weight:600; }
+  .pos-repo .seg button:disabled { opacity:.45; cursor:not-allowed; }
+  .pos-enc { display:flex; align-items:center; gap:9px; margin-top:10px; font-size:13.5px; color:var(--text-soft); cursor:pointer; }
+  .pos-enc small { display:block; color:var(--faint); font-size:11.5px; line-height:1.6; }
+  #pos-enc-pw { width:100%; margin-top:8px; border:1.5px solid var(--border); border-radius:12px; padding:10px 14px; font-size:13.5px; outline:none; background:var(--input-bg); color:var(--text); display:none; }
+  .st-form input { width:100%; box-sizing:border-box; margin-top:8px; border:1.5px solid var(--border); border-radius:12px; padding:10px 14px; font-size:13.5px; outline:none; background:var(--input-bg); color:var(--text); line-height:1.6; }
+  .st-form label { display:block; font-size:12px; color:var(--faint); margin-top:12px; }
+  .st-status { font-size:12.5px; line-height:1.75; margin-top:10px; color:var(--muted); }
+  .st-status.err { color:#dc2626; } .st-status.ok { color:#059669; }
   details.settings { margin-top: 36px; background: var(--card-soft); border-radius: 16px; padding: 16px 20px; box-shadow: 0 3px 14px var(--shadow-card); }
   details.settings summary { cursor: pointer; font-size: 14px; font-weight: 600; color: var(--text-soft); }
   .pwform { display: flex; gap: 9px; flex-wrap: wrap; margin-top: 15px; }
@@ -1436,6 +1614,12 @@ ${THEME_HEAD}
       <button type="button" class="mini del" id="folder-delete">删除文件夹</button>
     </div>
     <div class="toolbar searchbar"><input id="search" type="search" placeholder="🔍 搜索文件名 / 标签（跨文件夹）…"></div>
+    <div class="repo-chips" id="repo-chips">
+      <button type="button" data-repo-filter="all" class="on">全部仓库</button>
+      <button type="button" data-repo-filter="local">本地</button>
+      <button type="button" data-repo-filter="blomp">Blomp</button>
+      <button type="button" data-repo-filter="enc">🔐 加密</button>
+    </div>
     <div id="folders-sec">
       <div class="sec-title" style="margin-top:4px">📁 文件夹<span class="more" id="folder-new">＋ 新建文件夹</span></div>
       <div id="folders"><div class="list-state" data-state="loading"><div class="spin"></div><div class="st-title">正在加载…</div></div><div class="skel"><div class="skel-row"></div><div class="skel-row"></div><div class="skel-row"></div></div></div>
@@ -1483,6 +1667,19 @@ ${THEME_HEAD}
         <div id="bk-preview-box"></div>
         <input id="bk-restore-login-pw" type="password" placeholder="云盘登录密码（确认写入）" autocomplete="current-password" style="display:none">
         <div class="item-acts"><button type="button" class="tool-btn primary" id="bk-restore" style="display:none">确认恢复写入</button></div>
+      </div>
+    </div>
+    <div class="menu-card" data-fold="menu-storage" data-fold-default="closed">
+      <div class="menu-row fold-head"><span class="mi">🗄️</span><span class="mt">存储仓库<small id="menu-repo-state">本地仓库 · Blomp 未配置</small></span><span class="fold-chev">▾</span></div>
+      <div class="menu-sub st-form">
+        <div class="menu-note">文件分两个仓库放：<b>本地</b>是云盘自带空间；<b>Blomp</b> 是外部 40GB 免费空间，适合大视频。Blomp 文件只经本云盘登录后查看/下载，不生成分享链接。密钥加密保存在服务器，页面只显示尾号，不回显全文。</div>
+        <label>Endpoint</label><input id="st-endpoint" value="https://storage.blomp.com" autocomplete="off">
+        <label>Region</label><input id="st-region" value="us-east-1" autocomplete="off">
+        <label>Bucket</label><input id="st-bucket" placeholder="Blomp 控制台里的 Bucket 名称" autocomplete="off">
+        <label>Access Key</label><input id="st-access" placeholder="未配置时填写；已配置留空=不改" autocomplete="off">
+        <label>Secret Key</label><input id="st-secret" type="password" placeholder="未配置时填写；已配置留空=不改" autocomplete="new-password">
+        <div class="item-acts"><button type="button" class="tool-btn" id="st-test">测试连接</button><button type="button" class="tool-btn primary" id="st-save">保存仓库配置</button></div>
+        <div class="st-status" id="st-status">正在读取配置…</div>
       </div>
     </div>
     <div class="menu-card" data-fold="menu-theme" data-fold-default="closed">
@@ -1599,6 +1796,15 @@ ${THEME_HEAD}
 <div id="pos-sheet">
   <div class="pos-head"><span id="pos-title">选择存储位置</span><button type="button" id="pos-cancel">取消</button></div>
   <div class="pos-sub" id="pos-sub"></div>
+  <div class="pos-repo" id="pos-repo" style="display:none">
+    <div class="pr-title">存到哪个仓库</div>
+    <div class="seg">
+      <button type="button" id="pos-repo-local">本地<small>云盘自带空间</small></button>
+      <button type="button" id="pos-repo-blomp">Blomp<small id="pos-repo-blomp-sub">40GB 外部空间</small></button>
+    </div>
+    <label class="pos-enc"><input type="checkbox" id="pos-enc"><span>端到端加密后上传<small>浏览器里加密，Blomp 只存密文；不能在线预览，下载时输密码解密，密码忘了文件就打不开</small></span></label>
+    <input id="pos-enc-pw" type="password" placeholder="设置加密密码（至少 8 位，务必记住）" autocomplete="new-password">
+  </div>
   <div id="pos-list"></div>
   <div class="pos-foot">
     <button type="button" class="ghost" id="pos-new">＋ 新建文件夹</button>
@@ -1649,6 +1855,7 @@ ${THEME_HEAD}
 </div>
 <script>
 var FILES = ${dataJson};
+var REPO = ${repoJson};
 var FOLDERS = ${foldersJson};
 var currentFolder = ''; // ''=全部（根目录+未上锁文件夹），否则为文件夹 id
 var filter = 'all';
@@ -1658,6 +1865,9 @@ var viewIdx = -1;
 var selectMode = false;
 var selected = {};
 var sortBy = 'time', sortAsc = false, viewMode = 'grid';
+var repoFilter = 'all';
+function repoTag(f) { return '<span class="repo-tag' + (f.storage === 'blomp' ? ' blomp' : '') + '">' + (f.storage === 'blomp' ? 'Blomp' : '本地') + '</span>' + (f.enc ? '<span class="repo-tag enc">🔐 加密</span>' : ''); }
+function repoMatch(f) { return repoFilter === 'all' || (repoFilter === 'enc' ? !!f.enc : (f.storage || 'local') === repoFilter); }
 try { sortBy = localStorage.getItem('drive-sort') || 'time'; sortAsc = localStorage.getItem('drive-sort-asc') === '1'; viewMode = localStorage.getItem('drive-view') || 'grid'; } catch (e) {}
 function sortFiles(list) {
   var arr = list.slice();
@@ -1936,8 +2146,11 @@ function renderStats() {
   // 进度条以每月约 10GB 下载流量为参照刻度（不是存储总容量）
   document.getElementById('greet-bar').style.width =
     Math.min(100, Math.max(3, total / 10737418240 * 100)) + '%';
+  var blompSize = 0, blompCount = 0;
+  act.forEach(function (f) { if (f.storage === 'blomp') { blompSize += f.size; blompCount++; } });
   document.getElementById('menu-storage').textContent =
-    '已用 ' + fmtSize(total) + ' · ' + totalCount + ' 个文件';
+    '已用 ' + fmtSize(total) + ' · ' + totalCount + ' 个文件' +
+    (blompCount ? '（Blomp ' + fmtSize(blompSize) + ' · ' + blompCount + ' 个）' : '');
   var tc = trashFiles().length;
   document.getElementById('menu-trash').textContent =
     tc ? tc + ' 个文件 · ' + fmtSize(trashSize) : '空';
@@ -1996,7 +2209,9 @@ function selCls(f) { return (selectMode && selected[f.id]) ? ' selected' : ''; }
 function tileHtml(f) {
   var k = kind(f);
   var thumb;
-  if (f.chunked) {
+  if (f.enc) {
+    thumb = '<div class="noimg">🔐</div><div class="play">加密</div>';
+  } else if (f.chunked) {
     // 分片大文件没有缩略图，用图标 + 角标
     thumb = '<div class="noimg">' + (k === 'video' ? '🎬' : k === 'image' ? '🖼️' : icon(f)) + '</div><div class="play">大文件</div>';
   } else if (k === 'image') {
@@ -2008,7 +2223,7 @@ function tileHtml(f) {
     '<span class="sel-check">✓</span>' +
     '<button type="button" class="star' + (f.fav ? ' on' : '') + '" data-fav="' + f.id + '" title="收藏">' + (f.fav ? '★' : '☆') + '</button></div>' +
     '<div class="tile-meta"><div class="tm"><div class="tile-name" title="' + esc(f.name) + '">' + esc(f.name) + '</div>' +
-    '<div class="tile-sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.created) + ((keyword || currentView === 'cat') ? ' · ' + esc(locName(f)) : '') + tagStr(f) + '</div></div>' +
+    '<div class="tile-sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.created) + repoTag(f) + ((keyword || currentView === 'cat') ? ' · ' + esc(locName(f)) : '') + tagStr(f) + '</div></div>' +
     '<button type="button" class="dots" data-menu="' + f.id + '" title="操作">···</button></div></div>';
 }
 function rowHtml(f) {
@@ -2016,7 +2231,7 @@ function rowHtml(f) {
   return '<div class="row' + selCls(f) + '" data-file="' + f.id + '"><span class="sel-check">✓</span>' +
     '<div class="ico"' + (openable ? ' data-open="' + f.id + '" style="cursor:pointer"' : '') + '>' + icon(f) + '</div>' +
     '<div class="meta"' + (openable ? ' data-open="' + f.id + '" style="cursor:pointer"' : '') + '><div class="name" title="' + esc(f.name) + '">' + esc(f.name) + '</div>' +
-    '<div class="sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.created) + ((keyword || currentView === 'cat') ? ' · ' + esc(locName(f)) : '') + tagStr(f) + '</div></div>' +
+    '<div class="sub">' + fmtSize(f.size) + ' · ' + fmtDate(f.created) + repoTag(f) + ((keyword || currentView === 'cat') ? ' · ' + esc(locName(f)) : '') + tagStr(f) + '</div></div>' +
     '<button class="mini starbtn' + (f.fav ? ' on' : '') + '" data-fav="' + f.id + '">' + (f.fav ? '★' : '☆') + '</button>' +
     '<button type="button" class="dots" data-menu="' + f.id + '" title="操作">···</button></div>';
 }
@@ -2029,20 +2244,24 @@ function render() {
   renderFolders();
   var box = document.getElementById('list');
   // 根目录无搜索：只看文件夹（含「未分类」），不平铺全部文件
-  if (!currentFolder && !keyword) { box.innerHTML = ''; return; }
+  if (!currentFolder && !keyword && repoFilter === 'all') { box.innerHTML = ''; return; }
   var list = activeFiles().filter(function (f) {
+    if (!repoMatch(f)) return false;
     if (keyword) {
       // 全局搜索：跨文件夹，上锁文件夹文件不出现
       if (inLockedFolder(f)) return false;
       return f.name.toLowerCase().indexOf(keyword) >= 0 || (f.tags || []).some(function (t) { return t.toLowerCase().indexOf(keyword) >= 0; });
     }
+    if (!currentFolder) return !inLockedFolder(f);
     if (currentFolder === '__uncat__') return !f.folder;
     return f.folder === currentFolder;
   });
   if (!list.length) {
     box.innerHTML = keyword
       ? stateHtml('no-result', '🔍', '没有搜到「' + keyword + '」', '换个关键词试试，或清空搜索看全部文件')
-      : stateHtml('empty', '📂', '这个文件夹还是空的', '点右下角 + 上传，或把文件剪切/复制过来');
+      : repoFilter !== 'all'
+        ? stateHtml('empty', '🗄️', '这个仓库里还没有文件', repoFilter === 'blomp' && !REPO.configured ? '先到「菜单 → 存储仓库」配置 Blomp，再上传时选 Blomp' : '上传时在「选择存储位置」里选这个仓库')
+        : stateHtml('empty', '📂', '这个文件夹还是空的', '点右下角 + 上传，或把文件剪切/复制过来');
     return;
   }
   var html = keyword
@@ -2052,6 +2271,12 @@ function render() {
   box.innerHTML = html;
 }
 
+document.getElementById('repo-chips').addEventListener('click', function (e) {
+  var b = e.target.closest('[data-repo-filter]'); if (!b) return;
+  repoFilter = b.dataset.repoFilter;
+  document.querySelectorAll('#repo-chips button').forEach(function (x) { x.classList.toggle('on', x === b); });
+  render();
+});
 document.getElementById('search').addEventListener('input', function (e) {
   keyword = e.target.value.trim().toLowerCase();
   render();
@@ -2063,6 +2288,7 @@ function openViewer(id) {
   // 切换范围按当前页面：媒体页只切媒体、回收站只切回收站、云盘按筛选、主页全部
   viewList = FILES.filter(function (f) {
     var k = kind(f);
+    if (f.enc) return false;
     if (k !== 'image' && k !== 'video' && k !== 'audio' && k !== 'pdf') return false;
     if (currentView === 'trash') return !!f.deleted;
     if (f.deleted) return false;
@@ -2752,6 +2978,7 @@ async function toggleFav(f) {
 }
 // 点文件统一入口：已知类型直接打开；未知/无后缀先让服务器嗅探内容再打开
 async function openFileSmart(f) {
+  if (f.enc) { toast('加密文件不能在线预览，下载时输入加密密码解密'); downloadFile(f); return; }
   var k = kind(f);
   if (f.deleted) {
     if (k === 'image' || k === 'video' || k === 'audio' || k === 'pdf') openViewer(f.id);
@@ -2875,8 +3102,29 @@ async function downloadChunked(f) {
     toast('拼接下载没成功，已改用系统下载');
   }
 }
+async function downloadEncrypted(f) {
+  var pw = prompt('输入「' + f.name + '」的加密密码，解密后保存到本机（密码只在本机用，不上传）');
+  if (pw === null) return;
+  if (!pw) { toast('没输入密码，已取消'); return; }
+  try {
+    toast('正在下载密文并解密，别关页面…');
+    var r = await fetch('/download/' + f.id);
+    if (!r.ok) throw new Error('下载失败（' + r.status + '）');
+    var ct = await r.arrayBuffer();
+    var key = await vaultDerive(pw, f.encMeta.salt, f.encMeta.iter || 210000);
+    var pt;
+    try { pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(f.encMeta.iv) }, key, ct); }
+    catch (e) { toast('密码不对，解密失败。文件没损坏，换对密码再试'); return; }
+    var url = URL.createObjectURL(new Blob([pt], { type: f.mime || 'application/octet-stream' }));
+    var a = document.createElement('a'); a.href = url; a.download = f.name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+    toast('解密完成 ✓');
+  } catch (e) { toast(e.message || '解密下载失败，请重试'); }
+}
 function downloadFile(f) {
-  if (f.chunked) downloadChunked(f);
+  if (f.enc) downloadEncrypted(f);
+  else if (f.chunked) downloadChunked(f);
   else anchorDownload(f);
 }
 document.getElementById('v-dl').addEventListener('click', function (e) {
@@ -3187,6 +3435,29 @@ var posMoveFile = null;
 var posMoveFiles = null;
 var posSel = ''; // ''=根目录
 var posBusy = false;
+var posRepo = 'local'; // 上传目标仓库 local | blomp
+function renderPosRepo() {
+  var blompBtn = document.getElementById('pos-repo-blomp');
+  document.getElementById('pos-repo-local').classList.toggle('on', posRepo === 'local');
+  blompBtn.classList.toggle('on', posRepo === 'blomp');
+  blompBtn.disabled = !REPO.configured;
+  document.getElementById('pos-repo-blomp-sub').textContent = REPO.configured ? '40GB 外部空间' : '未配置，去菜单→存储仓库';
+  var enc = document.getElementById('pos-enc');
+  if (posRepo !== 'blomp') enc.checked = false;
+  document.getElementById('pos-enc-pw').style.display = enc.checked ? 'block' : 'none';
+}
+document.getElementById('pos-repo-local').addEventListener('click', function () { posRepo = 'local'; renderPosRepo(); });
+document.getElementById('pos-repo-blomp').addEventListener('click', function () {
+  if (!REPO.configured) { toast('Blomp 还没配置，先到「菜单 → 存储仓库」填写'); return; }
+  posRepo = 'blomp'; renderPosRepo();
+});
+document.getElementById('pos-enc').addEventListener('change', function (e) {
+  if (e.target.checked) {
+    if (!REPO.configured) { e.target.checked = false; toast('加密上传需要先配置 Blomp 仓库'); return; }
+    posRepo = 'blomp';
+  }
+  renderPosRepo();
+});
 function renderPosList() {
   var items = [{ id: '', name: '未分类', sub: '不放进任何文件夹', ico: '📂' }]
     .concat(FOLDERS.map(function (fo) {
@@ -3215,6 +3486,8 @@ function openPosSheet(mode, files, moveFile, moveFiles) {
                     : '把「' + moveFile.name + '」' + (mode === 'copy' ? '复制' : '剪切') + '到选中的位置')
     : '已选择 ' + posFiles.length + ' 个文件，选好位置点「上传」开始传';
   document.getElementById('pos-ok').textContent = mode === 'move' ? '剪切到这里' : mode === 'copy' ? '复制到这里' : '上传';
+  document.getElementById('pos-repo').style.display = mode === 'upload' ? 'block' : 'none';
+  if (mode === 'upload') { posRepo = 'local'; document.getElementById('pos-enc').checked = false; document.getElementById('pos-enc-pw').value = ''; renderPosRepo(); }
   renderPosList();
   document.getElementById('pos-mask').classList.add('open');
   document.getElementById('pos-sheet').classList.add('open');
@@ -3307,8 +3580,13 @@ document.getElementById('pos-ok').addEventListener('click', async function () {
   if (posBusy) return;
   if (posMode === 'upload') {
     var files = posFiles, target = posSel;
+    var encOn = document.getElementById('pos-enc').checked;
+    var encPw = document.getElementById('pos-enc-pw').value;
+    if (encOn && encPw.length < 8) { toast('加密密码至少 8 位'); document.getElementById('pos-enc-pw').focus(); return; }
+    if (encOn && files.some(function (f) { return f.size > 200 * 1024 * 1024; })) { toast('加密上传单文件上限 200MB（浏览器内存加密），大文件请不加密存 Blomp'); return; }
+    var opts = { storage: posRepo, enc: encOn, encPw: encPw };
     closePosSheet();
-    startUpload(files, target);
+    startUpload(files, target, opts);
   } else if ((posMode === 'move' || posMode === 'copy') && (posMoveFile || posMoveFiles)) {
     posBusy = true;
     document.getElementById('pos-ok').disabled = true;
@@ -3364,7 +3642,7 @@ function enqueue(fileList) {
   toast('已选择 ' + files.length + ' 个文件');
   openPosSheet('upload', files, null);
 }
-function startUpload(files, targetFolder) {
+function startUpload(files, targetFolder, opts) {
   var fo = targetFolder && folderById(targetFolder);
   toast('开始上传 ' + files.length + ' 个文件' + (fo ? '到「' + fo.name + '」' : '到未分类'));
   var box = document.getElementById('uploads');
@@ -3375,7 +3653,7 @@ function startUpload(files, targetFolder) {
     row.innerHTML = '<div class="up-top"><span class="up-name"></span><span class="up-pct">准备上传…</span></div><div class="up-bar"><div class="up-fill"></div></div>';
     row.querySelector('.up-name').textContent = file.name + '（' + fmtSize(file.size) + '）';
     box.appendChild(row);
-    queue.push({ file: file, row: row, folder: targetFolder || '' });
+    queue.push({ file: file, row: row, folder: targetFolder || '', opts: opts || { storage: 'local' } });
   });
   box.scrollIntoView({ behavior: 'smooth', block: 'center' });
   pump();
@@ -3386,7 +3664,7 @@ async function pump() {
   var done = 0, failed = 0;
   while (queue.length) {
     var job = queue.shift();
-    var ok = await uploadOne(job.file, job.row, job.folder);
+    var ok = await uploadOne(job.file, job.row, job.folder, job.opts);
     if (ok) done++; else failed++;
   }
   uploading = false;
@@ -3411,17 +3689,34 @@ function fetchTimeout(url, opts) {
 }
 var CHUNK_THRESHOLD = 900 * 1024 * 1024; // 超过 900MB 走分片（单对象上限约 1GB，留余量）
 var CHUNK_SIZE = 200 * 1024 * 1024; // 每片约 200MB
-async function uploadOne(file, row, folder) {
-  if (file.size > CHUNK_THRESHOLD) return uploadChunked(file, row, folder);
+async function encEncryptFile(file, pw, row) {
+  setPct(row, 1, '浏览器加密中…');
+  var salt = crypto.getRandomValues(new Uint8Array(16));
+  var iv = crypto.getRandomValues(new Uint8Array(12));
+  var key = await vaultDerive(pw, b64(salt), 210000);
+  var ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, key, await file.arrayBuffer());
+  return { blob: new Blob([ct], { type: 'application/octet-stream' }),
+    meta: { v: 1, salt: b64(salt), iv: b64(iv), iter: 210000 } };
+}
+async function uploadOne(file, row, folder, opts) {
+  opts = opts || { storage: 'local' };
+  var upFile = file, encMeta = null;
+  if (opts.enc) {
+    try { var enc = await encEncryptFile(file, opts.encPw, row); upFile = enc.blob; encMeta = enc.meta; }
+    catch (e) { row.classList.add('err'); setPct(row, 100, '加密失败，未上传'); return false; }
+  }
+  if (opts.storage !== 'blomp' && upFile.size > CHUNK_THRESHOLD) return uploadChunked(file, row, folder);
+  var origName = arguments[0].name, origType = arguments[0].type, origSize = arguments[0].size;
+  file = upFile;
   setPct(row, 2, '连接中…');
   try {
     // 直传桶：先向服务器要临时通行证，再把文件直接传进桶，绕开平台 60 秒限制
     var r = await fetchTimeout('/upload-url', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: file.name, type: file.type, size: file.size, folder: folder || '' })
+      body: JSON.stringify({ name: origName, type: origType, size: file.size, folder: folder || '', storage: opts.storage })
     });
-    if (!r.ok) throw new Error('url');
+    if (!r.ok) { var ej = await r.json().catch(function () { return {}; }); throw new Error(ej.error || 'url'); }
     var j = await r.json();
     await putDirect(j.url, file, function (loaded, total) {
       if (total) { var p = Math.round(loaded / total * 100); setPct(row, p, p + '%'); }
@@ -3431,15 +3726,16 @@ async function uploadOne(file, row, folder) {
     var c = await fetchTimeout('/complete', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ id: j.id, name: file.name, type: file.type, size: file.size, folder: folder || '' })
+      body: JSON.stringify({ id: j.id, name: origName, type: origType, size: origSize, folder: folder || '', storage: opts.storage, encMeta: encMeta })
     });
-    if (!c.ok) throw new Error('complete');
+    if (!c.ok) { var cj2 = await c.json().catch(function () { return {}; }); throw new Error(cj2.error || 'complete'); }
     setPct(row, 100, '✓ 完成');
     return true;
   } catch (e) {
+    if (file.size > 900 * 1024 * 1024) { row.classList.add('err'); setPct(row, 100, '上传失败：' + (e.message || '网络问题') + '，请重试'); return false; }
     setPct(row, 0, '直传失败，改走服务器…');
     toast('直传没成功，正在改走服务器上传');
-    return uploadViaServer(file, row, folder);
+    return uploadViaServer(file, row, folder, opts, origName, origType, origSize, encMeta);
   }
 }
 // 大文件分片上传：切成约 200MB 一片逐片直传，进度按总字节算；
@@ -3525,14 +3821,16 @@ function putDirect(url, file, onProgress) {
     xhr.send(file);
   });
 }
-function uploadViaServer(file, row, folder) {
+function uploadViaServer(file, row, folder, opts, origName, origType, origSize, encMeta) {
   return new Promise(function (resolve) {
     setPct(row, 0, '0%');
     var xhr = new XMLHttpRequest();
     xhr.open('POST', '/upload');
-    xhr.setRequestHeader('x-file-name', encodeURIComponent(file.name));
-    xhr.setRequestHeader('x-file-type', file.type || 'application/octet-stream');
+    xhr.setRequestHeader('x-file-name', encodeURIComponent(origName || file.name));
+    xhr.setRequestHeader('x-file-type', origType || file.type || 'application/octet-stream');
     if (folder) xhr.setRequestHeader('x-folder', folder);
+    if (opts && opts.storage) xhr.setRequestHeader('x-storage', opts.storage);
+    if (encMeta) { xhr.setRequestHeader('x-enc-meta', encodeURIComponent(JSON.stringify(encMeta))); xhr.setRequestHeader('x-orig-size', String(origSize)); }
     var stall2 = setTimeout(function () { xhr.abort(); }, 60000);
     xhr.upload.onprogress = function (e) {
       clearTimeout(stall2);
@@ -3958,6 +4256,47 @@ document.getElementById('in-vcf').addEventListener('change', async function (e) 
     toast('导入完成：新增 ' + j.added + ' 位' + (j.skipped ? '，跳过重复 ' + j.skipped + ' 位' : ''));
   } catch (err) { toast('导入失败，确认文件是 .vcf 格式'); }
 });
+
+// ---------- 存储仓库设置（Blomp 配置：密钥不回显，只显示尾号）----------
+function stStatus(text, cls) {
+  var el = document.getElementById('st-status');
+  el.textContent = text; el.className = 'st-status' + (cls ? ' ' + cls : '');
+}
+function renderRepoState() {
+  document.getElementById('menu-repo-state').textContent = REPO.configured
+    ? '本地 + Blomp（' + REPO.bucket + ' · Key 尾号 ' + REPO.accessKeyTail + '）'
+    : '本地仓库 · Blomp 未配置';
+  document.getElementById('st-endpoint').value = REPO.endpoint || 'https://storage.blomp.com';
+  document.getElementById('st-region').value = REPO.region || 'us-east-1';
+  document.getElementById('st-bucket').value = REPO.bucket || '';
+  document.getElementById('st-access').placeholder = REPO.configured ? '已保存（尾号 ' + REPO.accessKeyTail + '），留空=不改' : '填写 Access Key';
+  document.getElementById('st-secret').placeholder = REPO.configured ? '已保存，留空=不改' : '填写 Secret Key';
+  stStatus(REPO.configured ? 'Blomp 已配置，上传时可选存到 Blomp。改 Key 时填新值再保存，留空保持原值。'
+    : '还没配置 Blomp。填好 Bucket 和 Key 后先「测试连接」，成功再保存。', REPO.configured ? 'ok' : '');
+}
+function stBody() {
+  return { endpoint: document.getElementById('st-endpoint').value.trim(),
+    region: document.getElementById('st-region').value.trim(),
+    bucket: document.getElementById('st-bucket').value.trim(),
+    accessKey: document.getElementById('st-access').value.trim(),
+    secretKey: document.getElementById('st-secret').value.trim() };
+}
+async function stCall(path, busyText, doneText) {
+  var btns = [document.getElementById('st-test'), document.getElementById('st-save')];
+  btns.forEach(function (b) { b.disabled = true; });
+  stStatus(busyText);
+  try {
+    var r = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(stBody()) });
+    var j = await r.json().catch(function () { return {}; });
+    if (!r.ok) throw new Error(j.error || '操作失败，稍后再试');
+    if (j.blomp) { REPO = j.blomp; document.getElementById('st-access').value = ''; document.getElementById('st-secret').value = ''; renderRepoState(); }
+    stStatus(doneText, 'ok'); toast(doneText);
+  } catch (e) { stStatus(e.message + '。已填内容保留，改好后重试。', 'err'); }
+  btns.forEach(function (b) { b.disabled = false; });
+}
+document.getElementById('st-test').addEventListener('click', function () { stCall('/storage/test', '正在连接 Blomp…', '连接成功，Bucket 可访问，可以保存了'); });
+document.getElementById('st-save').addEventListener('click', function () { stCall('/storage/config', '正在保存配置…', '仓库配置已保存'); });
+renderRepoState();
 
 // ---------- 密码保管器（端到端加密：WebCrypto PBKDF2 + AES-GCM） ----------
 var vaultMeta = null;      // {exists, salt, iterations, checkIv, checkCt}
@@ -4502,15 +4841,21 @@ async function handleUpload(req: Request): Promise<Response> {
   const mime = mimeOf(name, req.headers.get("x-file-type"));
   const target = await resolveTargetFolder(req, req.headers.get("x-folder"));
   if ("error" in target) return Response.json({ error: target.error }, { status: target.status });
+  const storage = req.headers.get("x-storage") === "blomp" ? "blomp" : "local";
+  const encMeta = parseEncMeta(req.headers.get("x-enc-meta") ? decodeURIComponent(req.headers.get("x-enc-meta")!) : null);
+  const origSize = Number(req.headers.get("x-orig-size") || 0);
+  const blompCfg = storage === "blomp" ? await loadBlompCfg() : null;
+  if (storage === "blomp" && !blompCfg) return Response.json({ error: "Blomp 仓库还没配置，先到菜单→存储仓库填写" }, { status: 400 });
   const declared = Number(req.headers.get("content-length") || 0);
-  if (declared > MAX_FILE_SIZE) return Response.json({ error: "文件超过 1GB 上限" }, { status: 413 });
+  const cap = storage === "blomp" ? BLOMP_MAX : MAX_FILE_SIZE;
+  if (declared > cap) return Response.json({ error: `文件超过 ${fmtSize(cap)} 上限` }, { status: 413 });
   const id = newId();
   let size = 0;
   let tooLarge = false;
   const counter = new TransformStream({
     transform(chunk, controller) {
       size += chunk.byteLength;
-      if (size > MAX_FILE_SIZE) {
+      if (size > cap) {
         tooLarge = true;
         throw new Error("too-large");
       }
@@ -4518,7 +4863,7 @@ async function handleUpload(req: Request): Promise<Response> {
     },
   });
   try {
-    const putUrl = s3.presign(id, { method: "PUT", expiresIn: 3600 });
+    const putUrl = blompCfg ? blompPresign(blompCfg, "PUT", id) : s3.presign(id, { method: "PUT", expiresIn: 3600 });
     const res = await fetch(putUrl, {
       method: "PUT",
       body: req.body.pipeThrough(counter),
@@ -4528,13 +4873,16 @@ async function handleUpload(req: Request): Promise<Response> {
     });
     if (!res.ok) throw new Error("bucket PUT failed: " + res.status);
   } catch (e) {
-    try { await s3.delete(id); } catch {}
-    if (tooLarge) return Response.json({ error: "文件超过 1GB 上限" }, { status: 413 });
+    try { if (blompCfg) await blompDelete(id); else await s3.delete(id); } catch {}
+    if (tooLarge) return Response.json({ error: `文件超过 ${fmtSize(cap)} 上限` }, { status: 413 });
     throw e;
   }
-  if (!(await s3.file(id).exists())) return Response.json({ error: "文件保存失败，请重试" }, { status: 500 });
-  await sql`INSERT INTO file_meta (id, name, mime, size, folder) VALUES (${id}, ${name}, ${mime}, ${size}, ${target.folder})`;
-  await sniffAfterUpload(id, name, mime);
+  const exists = blompCfg ? (await blompHead(blompCfg, id)).ok : await s3.file(id).exists();
+  if (!exists) return Response.json({ error: "文件保存失败，请重试" }, { status: 500 });
+  const metaSize = encMeta && origSize > 0 ? origSize : size;
+  await sql`INSERT INTO file_meta (id, name, mime, size, folder, storage, enc_meta)
+    VALUES (${id}, ${name}, ${mime}, ${metaSize}, ${target.folder}, ${storage}, ${encMeta})`;
+  if (!encMeta) await sniffAfterUpload(id, name, mime, null, storage);
   return Response.json({ id });
 }
 
@@ -4542,17 +4890,21 @@ async function handleUpload(req: Request): Promise<Response> {
 // 不经过服务器转发，绕开平台「60 秒内必须开始返回」的限制，大文件也能慢慢传完。
 // 通行证只能登录后领取，且只对这一个新文件 id 有效、1 小时过期。
 async function handleUploadUrl(req: Request): Promise<Response> {
-  const body = (await req.json().catch(() => ({}))) as { name?: string; type?: string; size?: number; folder?: string; chunk?: boolean };
+  const body = (await req.json().catch(() => ({}))) as { name?: string; type?: string; size?: number; folder?: string; chunk?: boolean; storage?: string };
   const name = (body.name ?? "").trim();
   const size = Number(body.size ?? 0);
   if (!name || !(size >= 0)) return Response.json({ error: "缺少文件信息" }, { status: 400 });
   const target = await resolveTargetFolder(req, body.folder);
   if ("error" in target) return Response.json({ error: target.error }, { status: target.status });
-  if (size > MAX_FILE_SIZE) return Response.json({ error: `文件太大了，单个文件上限 ${fmtSize(MAX_FILE_SIZE)}` }, { status: 413 });
+  const storage = body.storage === "blomp" && !body.chunk ? "blomp" : "local";
+  const cap = storage === "blomp" ? BLOMP_MAX : MAX_FILE_SIZE;
+  if (size > cap) return Response.json({ error: `文件太大了，单个文件上限 ${fmtSize(cap)}` }, { status: 413 });
+  const blompCfg = storage === "blomp" ? await loadBlompCfg() : null;
+  if (storage === "blomp" && !blompCfg) return Response.json({ error: "Blomp 仓库还没配置，先到菜单→存储仓库填写" }, { status: 400 });
   // 分片的 key 带 chunk 前缀，清理孤儿分片时只认这个前缀，碰不到普通文件
   const id = body.chunk ? "chunk" + newId() : newId();
-  const url = s3.presign(id, { method: "PUT", expiresIn: 3600 });
-  return Response.json({ id, url });
+  const url = blompCfg ? blompPresign(blompCfg, "PUT", id) : s3.presign(id, { method: "PUT", expiresIn: 3600 });
+  return Response.json({ id, url, storage });
 }
 
 // 分片全部传完后登记为一个文件条目：逐片核对桶里真实大小，总和必须等于原文件大小
@@ -4632,25 +4984,40 @@ async function handleParts(id: string, req: Request): Promise<Response> {
 
 // 直传完成后浏览器回来登记：确认文件真的在桶里，再把信息写进数据库
 async function handleComplete(req: Request): Promise<Response> {
-  const body = (await req.json().catch(() => ({}))) as { id?: string; name?: string; type?: string; size?: number; folder?: string };
+  const body = (await req.json().catch(() => ({}))) as { id?: string; name?: string; type?: string; size?: number; folder?: string; storage?: string; encMeta?: unknown };
   const id = (body.id ?? "").trim();
   const name = (body.name ?? "").trim().slice(0, 255);
   if (!ID_RE.test(id) || !name) return Response.json({ error: "缺少文件信息" }, { status: 400 });
   const target = await resolveTargetFolder(req, body.folder);
   if ("error" in target) return Response.json({ error: target.error }, { status: target.status });
-  const obj = s3.file(id);
-  if (!(await obj.exists())) return Response.json({ error: "文件还没传完" }, { status: 400 });
-  const size = obj.size > 0 ? obj.size : Number(body.size ?? 0);
-  if (size > MAX_FILE_SIZE) {
-    try { await s3.delete(id); } catch {}
-    return Response.json({ error: "文件超过 1GB 上限" }, { status: 413 });
+  const storage = body.storage === "blomp" ? "blomp" : "local";
+  const encMeta = parseEncMeta(body.encMeta);
+  const blompCfg = storage === "blomp" ? await loadBlompCfg() : null;
+  if (storage === "blomp" && !blompCfg) return Response.json({ error: "Blomp 仓库还没配置" }, { status: 400 });
+  let storedSize = 0;
+  if (blompCfg) {
+    const head = await blompHead(blompCfg, id);
+    if (!head.ok) return Response.json({ error: "文件还没传完" }, { status: 400 });
+    storedSize = head.size;
+  } else {
+    const obj = s3.file(id);
+    if (!(await obj.exists())) return Response.json({ error: "文件还没传完" }, { status: 400 });
+    storedSize = obj.size;
   }
+  const cap = storage === "blomp" ? BLOMP_MAX : MAX_FILE_SIZE;
+  if (storedSize > cap) {
+    try { if (blompCfg) await blompDelete(id); else await s3.delete(id); } catch {}
+    return Response.json({ error: `文件超过 ${fmtSize(cap)} 上限` }, { status: 413 });
+  }
+  const size = encMeta ? Number(body.size ?? 0) : (storedSize > 0 ? storedSize : Number(body.size ?? 0));
+  if (!(size >= 0)) return Response.json({ error: "文件大小不对" }, { status: 400 });
   const rows = (await sql`
-    INSERT INTO file_meta (id, name, mime, size, folder) VALUES (${id}, ${name}, ${mimeOf(name, body.type)}, ${size}, ${target.folder})
+    INSERT INTO file_meta (id, name, mime, size, folder, storage, enc_meta)
+    VALUES (${id}, ${name}, ${mimeOf(name, body.type)}, ${size}, ${target.folder}, ${storage}, ${encMeta})
     ON CONFLICT (id) DO NOTHING RETURNING id
   `) as { id: string }[];
   if (rows.length === 0) return Response.json({ error: "文件已登记" }, { status: 409 });
-  await sniffAfterUpload(id, name, mimeOf(name, body.type));
+  if (!encMeta) await sniffAfterUpload(id, name, mimeOf(name, body.type), null, storage);
   return Response.json({ id });
 }
 
@@ -4728,14 +5095,38 @@ async function handleFile(id: string, req: Request, inline: boolean): Promise<Re
   if (!ID_RE.test(id)) return new Response("文件不存在", { status: 404 });
   // 上锁文件夹未解锁：直接猜链接查看/下载也拒绝（服务端校验）
   if (await fileLockedFor(req, id)) return new Response("这个文件在上锁文件夹里，先解锁再查看", { status: 403 });
-  const rows = (await sql`SELECT name, mime, size, parts FROM file_meta WHERE id = ${id}`) as {
+  const rows = (await sql`SELECT name, mime, size, parts, storage, enc_meta FROM file_meta WHERE id = ${id}`) as {
     name: string;
     mime: string;
     size: number;
     parts: string | null;
+    storage: string;
+    enc_meta: string | null;
   }[];
   if (rows.length === 0) return new Response("文件不存在", { status: 404 });
   const f = rows[0]!;
+  if (f.enc_meta && inline) return new Response("加密文件不能在线预览，请下载后输入密码解密", { status: 409 });
+  if (f.storage === "blomp") {
+    // Blomp 下载/预览走服务端代理：登录校验已过，Range 原样转发，流式回传，不暴露直链
+    const cfg = await loadBlompCfg();
+    if (!cfg) return new Response("Blomp 仓库配置已丢失，重新配置后才能取回文件", { status: 409 });
+    const range = req.headers.get("range");
+    const upstream = await blompFetch(cfg, req.method === "HEAD" ? "HEAD" : "GET", id, { range });
+    if (!upstream.ok && upstream.status !== 206)
+      return new Response("从 Blomp 取文件失败（" + upstream.status + "），稍后再试", { status: 502 });
+    const headers: Record<string, string> = {
+      ...SEC_HEADERS,
+      "content-type": f.enc_meta ? "application/octet-stream" : f.mime,
+      "accept-ranges": "bytes",
+      "content-disposition": `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(f.name)}`,
+      "cache-control": inline ? "private, max-age=604800, immutable" : "private, no-store",
+    };
+    for (const h of ["content-length", "content-range"]) {
+      const v = upstream.headers.get(h); if (v) headers[h] = v;
+    }
+    if (f.mime === "image/svg+xml" && !f.enc_meta) headers["content-security-policy"] = "sandbox";
+    return new Response(req.method === "HEAD" ? null : upstream.body, { status: upstream.status, headers });
+  }
   // 无后缀/octet-stream 文件先嗅探回写真实类型，内联预览才不会被浏览器当下载
   if (needsSniff(f.name, f.mime)) {
     try {
@@ -4817,15 +5208,21 @@ async function handleRestore(id: string, req: Request): Promise<Response> {
 async function handlePurge(id: string, req: Request): Promise<Response> {
   if (!ID_RE.test(id)) return Response.json({ error: "文件不存在" }, { status: 404 });
   if (await fileLockedFor(req, id)) return Response.json({ error: "这个文件在上锁文件夹里，先解锁再操作" }, { status: 403 });
-  const rows = (await sql`SELECT parts FROM file_meta WHERE id = ${id}`) as { parts: string | null }[];
-  await sql`DELETE FROM file_meta WHERE id = ${id}`;
-  // 分片文件删全部片；普通文件删本体。软删/恢复不动桶，只在这里真删
+  const rows = (await sql`SELECT parts, storage FROM file_meta WHERE id = ${id}`) as { parts: string | null; storage: string }[];
+  // 先删仓库本体，成功才删记录，避免记录没了文件还占 Blomp 空间找不到
   const parts = rows.length ? parseParts(rows[0]!.parts) : null;
-  if (parts) {
-    for (const p of parts) { try { await s3.delete(p.key); } catch {} }
-  } else {
-    await s3.delete(id);
+  try {
+    if (parts) {
+      for (const p of parts) { try { await s3.delete(p.key); } catch {} }
+    } else if (rows[0]?.storage === "blomp") {
+      await blompDelete(id);
+    } else {
+      await s3.delete(id);
+    }
+  } catch (e) {
+    return Response.json({ error: "仓库文件没删掉，记录保留：" + (e instanceof Error ? e.message : "稍后再试") }, { status: 502 });
   }
+  await sql`DELETE FROM file_meta WHERE id = ${id}`;
   return Response.json({ ok: true });
 }
 async function handleFav(id: string, req: Request): Promise<Response> {
@@ -4902,15 +5299,10 @@ async function handleFolderUnlock(req: Request): Promise<Response> {
   const entries = nextUnlockEntries(req, folders, folder.id, folder);
   // 把该文件夹文件一并返回，页面合并进列表不用刷新（上传选位置时不丢已选文件）
   const rows = (await sql`
-    SELECT id, name, mime, size, created_at, fav, deleted_at, folder, parts FROM file_meta
+    SELECT id, name, mime, size, created_at, fav, deleted_at, folder, parts, tags, storage, enc_meta FROM file_meta
     WHERE folder = ${folder.id} ORDER BY created_at DESC
   `) as FileRow[];
-  const files = rows.map((f) => ({
-    id: f.id, name: f.name, mime: f.mime, size: Number(f.size),
-    created: new Date(f.created_at).getTime(), fav: !!f.fav,
-    deleted: f.deleted_at ? new Date(f.deleted_at).getTime() : 0, folder: f.folder || "",
-    chunked: !!parseParts(f.parts),
-  }));
+  const files = rows.map((f) => fileOut(f));
   return Response.json({ ok: true, files }, { headers: { "set-cookie": unlockCookie(req, entries) } });
 }
 async function handleRename(req: Request): Promise<Response> {
@@ -4940,9 +5332,11 @@ async function handleMove(req: Request): Promise<Response> {
 
 
 // ---------- 复制（文件 / 文件夹）：真复制桶对象，失败回滚不假成功 ----------
-async function copyObject(srcKey: string, dstKey: string, size: number): Promise<void> {
-  const getUrl = s3.presign(srcKey, { method: "GET", expiresIn: 3600 });
-  const putUrl = s3.presign(dstKey, { method: "PUT", expiresIn: 3600 });
+async function copyObject(srcKey: string, dstKey: string, size: number, storage = "local"): Promise<void> {
+  const cfg = storage === "blomp" ? await loadBlompCfg() : null;
+  if (storage === "blomp" && !cfg) throw new Error("Blomp 仓库未配置");
+  const getUrl = cfg ? blompPresign(cfg, "GET", srcKey) : s3.presign(srcKey, { method: "GET", expiresIn: 3600 });
+  const putUrl = cfg ? blompPresign(cfg, "PUT", dstKey) : s3.presign(dstKey, { method: "PUT", expiresIn: 3600 });
   const got = await fetch(getUrl);
   if (!got.ok || !got.body) throw new Error("读取原文件失败（" + got.status + "）");
   const put = await fetch(putUrl, {
@@ -4953,7 +5347,8 @@ async function copyObject(srcKey: string, dstKey: string, size: number): Promise
     duplex: "half",
   });
   if (!put.ok) throw new Error("写入副本失败（" + put.status + "）");
-  if (!(await s3.file(dstKey).exists())) throw new Error("副本保存失败，请重试");
+  const ok = cfg ? (await blompHead(cfg, dstKey)).ok : await s3.file(dstKey).exists();
+  if (!ok) throw new Error("副本保存失败，请重试");
 }
 function copyName(name: string): string {
   const dot = name.lastIndexOf(".");
@@ -4966,6 +5361,8 @@ function fileOut(f: FileRow) {
     created: new Date(f.created_at).getTime(), fav: !!f.fav,
     deleted: f.deleted_at ? new Date(f.deleted_at).getTime() : 0, folder: f.folder || "",
     chunked: !!parseParts(f.parts), tags: parseTags(f.tags),
+    storage: f.storage === "blomp" ? "blomp" : "local",
+    enc: !!f.enc_meta, encMeta: f.enc_meta ? JSON.parse(f.enc_meta) : null,
   };
 }
 // 复制一行文件到目标文件夹；分片文件逐片复制成新分片。返回新行与新对象 key（回滚用）
@@ -4985,17 +5382,17 @@ async function copyFileRow(src: FileRow, destFolder: string | null, name: string
       }
       partsJson = JSON.stringify(newParts);
     } else {
-      await copyObject(src.id, newFileId, Number(src.size));
+      await copyObject(src.id, newFileId, src.enc_meta ? Number(src.size) + 16 : Number(src.size), src.storage);
       keys.push(newFileId);
     }
     const rows = (await sql`
-      INSERT INTO file_meta (id, name, mime, size, folder, parts)
-      VALUES (${newFileId}, ${name.slice(0, 255)}, ${src.mime}, ${Number(src.size)}, ${destFolder}, ${partsJson})
-      RETURNING id, name, mime, size, created_at, fav, deleted_at, folder, parts
+      INSERT INTO file_meta (id, name, mime, size, folder, parts, storage, enc_meta)
+      VALUES (${newFileId}, ${name.slice(0, 255)}, ${src.mime}, ${Number(src.size)}, ${destFolder}, ${partsJson}, ${src.storage ?? "local"}, ${src.enc_meta ?? null})
+      RETURNING id, name, mime, size, created_at, fav, deleted_at, folder, parts, tags, storage, enc_meta
     `) as FileRow[];
     return { row: rows[0]!, keys };
   } catch (e) {
-    for (const k of keys) { try { await s3.delete(k); } catch {} }
+    for (const k of keys) { try { if (src.storage === "blomp") await blompDelete(k); else await s3.delete(k); } catch {} }
     throw e;
   }
 }
@@ -5008,7 +5405,7 @@ async function handleCopy(req: Request): Promise<Response> {
   const target = await resolveTargetFolder(req, body.folder);
   if ("error" in target) return Response.json({ error: target.error }, { status: target.status });
   const rows = (await sql`
-    SELECT id, name, mime, size, created_at, fav, deleted_at, folder, parts FROM file_meta WHERE id = ${fileId}
+    SELECT id, name, mime, size, created_at, fav, deleted_at, folder, parts, tags, storage, enc_meta FROM file_meta WHERE id = ${fileId}
   `) as FileRow[];
   if (!rows.length || rows[0]!.deleted_at) return Response.json({ error: "文件不存在" }, { status: 404 });
   const src = rows[0]!;
@@ -5028,7 +5425,7 @@ async function handleFolderCopy(req: Request): Promise<Response> {
     return Response.json({ error: "这个文件夹已上锁，先解锁再复制" }, { status: 403 });
   const name = ((body.name ?? "").trim() || folder.name + " 副本").slice(0, 60);
   const srcFiles = (await sql`
-    SELECT id, name, mime, size, created_at, fav, deleted_at, folder, parts FROM file_meta
+    SELECT id, name, mime, size, created_at, fav, deleted_at, folder, parts, tags, storage, enc_meta FROM file_meta
     WHERE folder = ${folder.id} AND deleted_at IS NULL ORDER BY created_at ASC
   `) as FileRow[];
   const newFolderId = newId();
@@ -5040,7 +5437,7 @@ async function handleFolderCopy(req: Request): Promise<Response> {
     // 全部回滚：删已复制文件记录与对象，再删新文件夹
     for (const d of done) {
       await sql`DELETE FROM file_meta WHERE id = ${d.row.id}`;
-      for (const k of d.keys) { try { await s3.delete(k); } catch {} }
+      for (const k of d.keys) { try { if (d.row.storage === "blomp") await blompDelete(k); else await s3.delete(k); } catch {} }
     }
     await sql`DELETE FROM folders WHERE id = ${newFolderId}`;
     return Response.json({ error: "复制文件夹失败，已回滚：" + (e instanceof Error ? e.message : "稍后再试") }, { status: 500 });
@@ -5056,17 +5453,28 @@ async function handleFolderCopy(req: Request): Promise<Response> {
 const TEXT_MAX = 2 * 1024 * 1024; // 文本编辑上限 2MB
 const ZIP_MAX_TOTAL = 200 * 1024 * 1024; // 压缩/解压总大小上限 200MB（内存打包）
 const ZIP_MAX_COUNT = 500;
-async function putObject(key: string, data: Uint8Array, mime: string): Promise<void> {
-  const putUrl = s3.presign(key, { method: "PUT", expiresIn: 3600 });
+async function putObject(key: string, data: Uint8Array, mime: string, storage = "local"): Promise<void> {
+  const cfg = storage === "blomp" ? await loadBlompCfg() : null;
+  if (storage === "blomp" && !cfg) throw new Error("Blomp 仓库未配置");
+  const putUrl = cfg ? blompPresign(cfg, "PUT", key) : s3.presign(key, { method: "PUT", expiresIn: 3600 });
   const put = await fetch(putUrl, {
     method: "PUT", body: data,
     headers: { "content-length": String(data.length), "content-type": mime },
   });
   if (!put.ok) throw new Error("写入失败（" + put.status + "）");
-  if (!(await s3.file(key).exists())) throw new Error("保存失败，请重试");
+  const ok = cfg ? (await blompHead(cfg, key)).ok : await s3.file(key).exists();
+  if (!ok) throw new Error("保存失败，请重试");
 }
 async function readFileBytes(row: FileRow): Promise<Uint8Array> {
+  if (row.enc_meta) throw new Error("加密文件不能在线编辑/打包，请下载解密后再处理");
   const parts = parseParts(row.parts);
+  if (!parts && row.storage === "blomp") {
+    const cfg = await loadBlompCfg();
+    if (!cfg) throw new Error("Blomp 仓库未配置");
+    const r = await blompFetch(cfg, "GET", row.id);
+    if (!r.ok) throw new Error("从 Blomp 读取失败（" + r.status + "）");
+    return new Uint8Array(await r.arrayBuffer());
+  }
   if (!parts) return new Uint8Array(await s3.file(row.id).arrayBuffer());
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -5082,7 +5490,7 @@ async function readFileBytes(row: FileRow): Promise<Uint8Array> {
 async function getFileRow(id: string): Promise<FileRow | null> {
   if (!ID_RE.test(id)) return null;
   const rows = (await sql`
-    SELECT id, name, mime, size, created_at, fav, deleted_at, folder, parts FROM file_meta WHERE id = ${id}
+    SELECT id, name, mime, size, created_at, fav, deleted_at, folder, parts, tags, storage, enc_meta FROM file_meta WHERE id = ${id}
   `) as FileRow[];
   return rows[0] && !rows[0].deleted_at ? rows[0] : null;
 }
@@ -5094,9 +5502,16 @@ function isTextName(name: string, mime: string): boolean {
 // 只读头部 64KB 判定，不把大文件读进内存；判定出具体类型就回写 mime，
 // 文件名不动。之后图标/分类/打开方式都按新 mime 走，不必每次重嗅。
 const SNIFF_HEAD = 65536;
-async function readFileHead(row: { id: string; parts: string | null }, n = SNIFF_HEAD): Promise<Uint8Array> {
+async function readFileHead(row: { id: string; parts: string | null; storage?: string }, n = SNIFF_HEAD): Promise<Uint8Array> {
   const parts = parseParts(row.parts);
   const key = parts ? parts[0]!.key : row.id;
+  if (!parts && row.storage === "blomp") {
+    const cfg = await loadBlompCfg();
+    if (!cfg) throw new Error("Blomp 仓库未配置");
+    const r = await blompFetch(cfg, "GET", key, { range: `bytes=0-${n - 1}` });
+    if (!r.ok && r.status !== 206) throw new Error("从 Blomp 读取失败（" + r.status + "）");
+    return new Uint8Array(await r.arrayBuffer());
+  }
   return new Uint8Array(await s3.file(key).slice(0, n).arrayBuffer());
 }
 async function sniffRow(row: FileRow): Promise<SniffResult> {
@@ -5109,10 +5524,10 @@ async function sniffRow(row: FileRow): Promise<SniffResult> {
   return r;
 }
 // 上传登记后顺手嗅探一次（失败不影响上传结果，点击时还会再嗅）
-async function sniffAfterUpload(id: string, name: string, mime: string, partsJson?: string | null): Promise<void> {
+async function sniffAfterUpload(id: string, name: string, mime: string, partsJson?: string | null, storage = "local"): Promise<void> {
   if (!needsSniff(name, mime)) return;
   try {
-    const r = sniffBytes(await readFileHead({ id, parts: partsJson ?? null }));
+    const r = sniffBytes(await readFileHead({ id, parts: partsJson ?? null, storage }));
     if (r.mime !== mime) await sql`UPDATE file_meta SET mime = ${r.mime} WHERE id = ${id}`;
   } catch {}
 }
@@ -5187,7 +5602,7 @@ async function handleTextSave(req: Request): Promise<Response> {
   const bytes = new TextEncoder().encode(String(body.content ?? ""));
   if (bytes.length > TEXT_MAX) return Response.json({ error: "内容超过 2MB 上限，未保存" }, { status: 400 });
   try {
-    await putObject(row.id, bytes, "text/plain; charset=utf-8");
+    await putObject(row.id, bytes, "text/plain; charset=utf-8", row.storage);
     await sql`UPDATE file_meta SET size = ${bytes.length}, mime = ${"text/plain"} WHERE id = ${row.id}`;
     return Response.json({ ok: true, size: bytes.length });
   } catch (e) {
@@ -5253,7 +5668,7 @@ async function handleOfficeSave(req: Request): Promise<Response> {
     })));
     if (rebuilt.length > OFFICE_MAX_BYTES)
       return Response.json({ error: "保存后文件超过 50MB 上限，未保存" }, { status: 400 });
-    await putObject(got.row.id, rebuilt, got.row.mime);
+    await putObject(got.row.id, rebuilt, got.row.mime, got.row.storage);
     await sql`UPDATE file_meta SET size = ${rebuilt.length} WHERE id = ${got.row.id}`;
     return Response.json({ ok: true, size: rebuilt.length, hash: officeHash(rebuilt) });
   } catch (e) {
@@ -5455,7 +5870,7 @@ async function handleZipCreate(req: Request): Promise<Response> {
     if (folder.pw_hash && !unlockedIds(req, [folder]).has(folder.id))
       return Response.json({ error: "这个文件夹已上锁，先解锁再压缩" }, { status: 403 });
     rows = (await sql`
-      SELECT id, name, mime, size, created_at, fav, deleted_at, folder, parts FROM file_meta
+      SELECT id, name, mime, size, created_at, fav, deleted_at, folder, parts, tags, storage, enc_meta FROM file_meta
       WHERE folder = ${folder.id} AND deleted_at IS NULL ORDER BY created_at ASC
     `) as FileRow[];
     if (!zipName) zipName = folder.name + ".zip";
@@ -5637,7 +6052,16 @@ async function hashFileRow(f: FileRow): Promise<string> {
   const parts = parseParts(f.parts);
   const keys = parts ? parts.map((x) => x.key) : [f.id];
   for (const key of keys) {
-    const stream = s3.file(key).stream();
+    let stream: ReadableStream<Uint8Array>;
+    if (!parts && f.storage === "blomp") {
+      const cfg = await loadBlompCfg();
+      if (!cfg) throw new Error("Blomp 仓库未配置");
+      const r = await blompFetch(cfg, "GET", key);
+      if (!r.ok || !r.body) throw new Error("从 Blomp 读取失败");
+      stream = r.body as ReadableStream<Uint8Array>;
+    } else {
+      stream = s3.file(key).stream();
+    }
     const reader = stream.getReader();
     for (;;) {
       const { done, value } = await reader.read();
@@ -6251,6 +6675,9 @@ Bun.serve({
 
       if (req.method === "GET" && path === "/") return await renderHome(req, url);
       if (req.method === "POST" && path === "/change-password") return await handleChangePassword(req);
+      if (req.method === "GET" && path === "/storage/config") return await handleStorageConfigGet();
+      if (req.method === "POST" && path === "/storage/config") return await handleStorageConfigSave(req);
+      if (req.method === "POST" && path === "/storage/test") return await handleStorageTest(req);
       if (req.method === "POST" && path === "/upload") return await handleUpload(req);
       if (req.method === "POST" && path === "/upload-url") return await handleUploadUrl(req);
       if (req.method === "POST" && path === "/complete") return await handleComplete(req);
