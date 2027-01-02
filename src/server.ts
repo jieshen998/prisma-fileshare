@@ -322,9 +322,11 @@ function blompSignKey(c: BlompCfg, day: string): Uint8Array {
   return k;
 }
 async function blompFetch(c: BlompCfg, method: string, key: string,
-  opts: { body?: BodyInit | null; headers?: Record<string, string>; range?: string | null } = {}): Promise<Response> {
+  opts: { body?: BodyInit | null; headers?: Record<string, string>; range?: string | null; query?: Record<string,string> } = {}): Promise<Response> {
   const { amz, day } = amzDates();
   const url = new URL(c.endpoint.replace(/\/$/, "") + blompPath(c, key));
+  const queryStr = opts.query ? new URLSearchParams(Object.entries(opts.query).sort(([a],[b])=>a<b?-1:1)).toString() : "";
+  if (queryStr) url.search = queryStr;
   const headers: Record<string, string> = {
     ...(opts.headers ?? {}),
     "x-amz-content-sha256": "UNSIGNED-PAYLOAD", "x-amz-date": amz,
@@ -332,7 +334,7 @@ async function blompFetch(c: BlompCfg, method: string, key: string,
   if (opts.range) headers["range"] = opts.range;
   const signedNames = ["host", ...Object.keys(headers).map((h) => h.toLowerCase())].sort();
   const canonHeaders = signedNames.map((h) => `${h}:${h === "host" ? url.host : headers[Object.keys(headers).find((k) => k.toLowerCase() === h)!]!.trim()}\n`).join("");
-  const canon = [method, url.pathname, "", canonHeaders, signedNames.join(";"), "UNSIGNED-PAYLOAD"].join("\n");
+  const canon = [method, url.pathname, queryStr, canonHeaders, signedNames.join(";"), "UNSIGNED-PAYLOAD"].join("\n");
   const scope = `${day}/${c.region}/s3/aws4_request`;
   const toSign = ["AWS4-HMAC-SHA256", amz, scope, sha256hex(canon)].join("\n");
   const sig = Buffer.from(hmac(blompSignKey(c, day), toSign)).toString("hex");
@@ -341,14 +343,16 @@ async function blompFetch(c: BlompCfg, method: string, key: string,
     // @ts-ignore 流式请求体需要 duplex
     duplex: opts.body && typeof opts.body === "object" && "pipeThrough" in (opts.body as object) ? "half" : undefined });
 }
-function blompPresign(c: BlompCfg, method: string, key: string, expiresIn = 3600): string {
+function blompPresign(c: BlompCfg, method: string, key: string, expiresIn = 3600, extraQuery: Record<string,string> = {}): string {
   const { amz, day } = amzDates();
   const url = new URL(c.endpoint.replace(/\/$/, "") + blompPath(c, key));
   const scope = `${day}/${c.region}/s3/aws4_request`;
   const q = new URLSearchParams({
+    ...extraQuery,
     "X-Amz-Algorithm": "AWS4-HMAC-SHA256", "X-Amz-Credential": `${c.accessKey}/${scope}`,
     "X-Amz-Date": amz, "X-Amz-Expires": String(expiresIn), "X-Amz-SignedHeaders": "host",
   });
+  q.sort();
   const canon = [method, url.pathname, q.toString(), `host:${url.host}\n`, "host", "UNSIGNED-PAYLOAD"].join("\n");
   const toSign = ["AWS4-HMAC-SHA256", amz, scope, sha256hex(canon)].join("\n");
   q.set("X-Amz-Signature", Buffer.from(hmac(blompSignKey(c, day), toSign)).toString("hex"));
@@ -3705,6 +3709,8 @@ async function uploadOne(file, row, folder, opts) {
     try { var enc = await encEncryptFile(file, opts.encPw, row); upFile = enc.blob; encMeta = enc.meta; }
     catch (e) { row.classList.add('err'); setPct(row, 100, '加密失败，未上传'); return false; }
   }
+  if (opts.storage === 'blomp' && upFile.size > 64 * 1024 * 1024)
+    return uploadBlompMultipart(upFile, row, folder, opts, file.name, file.type, file.size, encMeta);
   if (opts.storage !== 'blomp' && upFile.size > CHUNK_THRESHOLD) return uploadChunked(file, row, folder);
   var origName = arguments[0].name, origType = arguments[0].type, origSize = arguments[0].size;
   file = upFile;
@@ -3732,12 +3738,68 @@ async function uploadOne(file, row, folder, opts) {
     setPct(row, 100, '✓ 完成');
     return true;
   } catch (e) {
-    if (file.size > 900 * 1024 * 1024) { row.classList.add('err'); setPct(row, 100, '上传失败：' + (e.message || '网络问题') + '，请重试'); return false; }
+    if (file.size > 900 * 1024 * 1024) { row.classList.add('err'); setPct(row, 100, '上传没成功，网络中断或文件太大，请换个网络重试'); return false; }
     setPct(row, 0, '直传失败，改走服务器…');
     toast('直传没成功，正在改走服务器上传');
     return uploadViaServer(file, row, folder, opts, origName, origType, origSize, encMeta);
   }
 }
+
+// Blomp 大文件：16MB 分片直传，单片失败自动重试 3 次，进度按总字节
+async function uploadBlompMultipart(file, row, folder, opts, origName, origType, origSize, encMeta) {
+  var PART = 16 * 1024 * 1024;
+  var totalParts = Math.ceil(file.size / PART);
+  var doneBytes = 0, mp = null;
+  setPct(row, 1, '大文件分片上传到 Blomp（共 ' + totalParts + ' 片）…');
+  try {
+    var sr = await fetchTimeout('/blomp-mp/start', { method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: origName, size: file.size, folder: folder || '' }) });
+    if (!sr.ok) { var se = await sr.json().catch(function(){return{};}); throw new Error(se.error || 'start'); }
+    mp = await sr.json();
+    for (var i = 0; i < totalParts; i++) {
+      var blob = file.slice(i * PART, Math.min((i + 1) * PART, file.size));
+      var okPart = false, lastErr = null;
+      for (var attempt = 0; attempt < 3 && !okPart; attempt++) {
+        try {
+          var ur = await fetchTimeout('/blomp-mp/part-url', { method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ id: mp.id, uploadId: mp.uploadId, partNumber: i + 1 }) });
+          if (!ur.ok) throw new Error('url');
+          var uj = await ur.json();
+          var base = doneBytes;
+          await putDirect(uj.url, blob, function (loaded) {
+            var pct = Math.round((base + loaded) / file.size * 100);
+            setPct(row, pct, pct + '%（第 ' + (i + 1) + '/' + totalParts + ' 片）');
+          });
+          okPart = true;
+        } catch (e) {
+          lastErr = e;
+          if (attempt < 2) { setPct(row, Math.round(doneBytes / file.size * 100), '第 ' + (i + 1) + ' 片没传上，自动重试…');
+            await new Promise(function (res) { setTimeout(res, 1500 * (attempt + 1)); }); }
+        }
+      }
+      if (!okPart) throw lastErr || new Error('part');
+      doneBytes += blob.size;
+    }
+    setPct(row, 99, '合并分片中…');
+    var cr = await fetchTimeout('/blomp-mp/complete', { method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: mp.id, uploadId: mp.uploadId, name: origName, type: origType,
+        size: origSize, folder: folder || '', encMeta: encMeta, partCount: totalParts }) });
+    if (!cr.ok) { var ce = await cr.json().catch(function(){return{};}); throw new Error(ce.error || 'complete'); }
+    setPct(row, 100, '✓ 完成');
+    return true;
+  } catch (e) {
+    if (mp) fetch('/blomp-mp/abort', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: mp.id, uploadId: mp.uploadId }) }).catch(function(){});
+    row.classList.add('err');
+    var msg = (e && e.message && /[\u4e00-\u9fff]/.test(e.message)) ? e.message : '上传没成功，网络中断，请换个网络重试';
+    setPct(row, 100, msg);
+    return false;
+  }
+}
+
 // 大文件分片上传：切成约 200MB 一片逐片直传，进度按总字节算；
 // 某片失败只重试该片（最多 3 次），最终失败清理已传分片，不留垃圾占空间
 async function uploadChunked(file, row, folder) {
@@ -3815,8 +3877,8 @@ function putDirect(url, file, onProgress) {
       stall = setTimeout(function () { xhr.abort(); reject(new Error('stall')); }, 45000);
       if (onProgress) onProgress(e.loaded, e.lengthComputable ? e.total : 0);
     };
-    xhr.onload = function () { clearTimeout(stall); if (xhr.status >= 200 && xhr.status < 300) resolve(); else reject(new Error('put')); };
-    xhr.onerror = function () { clearTimeout(stall); reject(new Error('put')); };
+    xhr.onload = function () { clearTimeout(stall); if (xhr.status >= 200 && xhr.status < 300) resolve(); else reject(new Error('put' + xhr.status)); };
+    xhr.onerror = function () { clearTimeout(stall); reject(new Error('network')); };
     xhr.onabort = function () { clearTimeout(stall); reject(new Error('abort')); };
     xhr.send(file);
   });
@@ -4980,6 +5042,96 @@ async function handleParts(id: string, req: Request): Promise<Response> {
     name: rows[0]!.name, mime: rows[0]!.mime, size: Number(rows[0]!.size),
     parts: parts.map((p) => ({ size: p.size, url: s3.presign(p.key, { method: "GET", expiresIn: 3600 }) })),
   });
+}
+
+
+// Blomp 大文件 multipart：单次 PUT 超约 1GB 易被拒/中断，改 16MB 分片直传+重试。
+// ETag 不依赖浏览器 CORS 暴露，服务端 ListParts 取回再 Complete。
+function xmlTag(xml: string, tag: string): string {
+  const m = xml.match(new RegExp("<" + tag + ">([\\s\\S]*?)</" + tag + ">"));
+  return m ? m[1]!.replace(/&quot;/g,'"').replace(/&amp;/g,"&").replace(/&lt;/g,"<").replace(/&gt;/g,">") : "";
+}
+async function handleBlompMpStart(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { name?: string; size?: number; folder?: string };
+  const name = (body.name ?? "").trim(); const size = Number(body.size ?? 0);
+  if (!name || !(size > 0)) return Response.json({ error: "缺少文件信息" }, { status: 400 });
+  if (size > BLOMP_MAX) return Response.json({ error: `文件太大了，单个文件上限 ${fmtSize(BLOMP_MAX)}` }, { status: 413 });
+  const target = await resolveTargetFolder(req, body.folder);
+  if ("error" in target) return Response.json({ error: target.error }, { status: target.status });
+  const cfg = await loadBlompCfg();
+  if (!cfg) return Response.json({ error: "Blomp 仓库还没配置，先到菜单→存储仓库填写" }, { status: 400 });
+  const id = newId();
+  const r = await blompFetch(cfg, "POST", id, { query: { uploads: "" } });
+  const xml = await r.text().catch(() => "");
+  const uploadId = xmlTag(xml, "UploadId");
+  if (!r.ok || !uploadId) return Response.json({ error: "Blomp 没接受分片上传（" + r.status + "），稍后重试" }, { status: 502 });
+  return Response.json({ id, uploadId });
+}
+async function handleBlompMpPartUrl(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { id?: string; uploadId?: string; partNumber?: number };
+  const id = String(body.id ?? ""); const uploadId = String(body.uploadId ?? ""); const partNumber = Number(body.partNumber ?? 0);
+  if (!ID_RE.test(id) || !uploadId || !(partNumber >= 1 && partNumber <= 10000))
+    return Response.json({ error: "分片信息不对" }, { status: 400 });
+  const cfg = await loadBlompCfg();
+  if (!cfg) return Response.json({ error: "Blomp 仓库还没配置" }, { status: 400 });
+  return Response.json({ url: blompPresign(cfg, "PUT", id, 3600, { partNumber: String(partNumber), uploadId }) });
+}
+async function handleBlompMpAbort(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { id?: string; uploadId?: string };
+  const cfg = await loadBlompCfg();
+  if (cfg && ID_RE.test(String(body.id ?? "")) && body.uploadId) {
+    try { await blompFetch(cfg, "DELETE", String(body.id), { query: { uploadId: String(body.uploadId) } }); } catch {}
+  }
+  return Response.json({ ok: true });
+}
+async function handleBlompMpComplete(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { id?: string; uploadId?: string; name?: string; type?: string; size?: number; folder?: string; encMeta?: unknown; partCount?: number };
+  const id = String(body.id ?? ""); const uploadId = String(body.uploadId ?? "");
+  const name = (body.name ?? "").trim().slice(0, 255); const size = Number(body.size ?? 0);
+  if (!ID_RE.test(id) || !uploadId || !name || !(size > 0)) return Response.json({ error: "缺少文件信息" }, { status: 400 });
+  const target = await resolveTargetFolder(req, body.folder);
+  if ("error" in target) return Response.json({ error: target.error }, { status: target.status });
+  const cfg = await loadBlompCfg();
+  if (!cfg) return Response.json({ error: "Blomp 仓库还没配置" }, { status: 400 });
+  // ListParts 取 ETag（分页标记续查）
+  const parts: { n: number; etag: string; size: number }[] = [];
+  let marker = "";
+  for (let page = 0; page < 20; page++) {
+    const q: Record<string,string> = { uploadId };
+    if (marker) q["part-number-marker"] = marker;
+    const r = await blompFetch(cfg, "GET", id, { query: q });
+    const xml = await r.text().catch(() => "");
+    if (!r.ok) return Response.json({ error: "核对分片失败（" + r.status + "），请重试上传" }, { status: 502 });
+    for (const m of xml.matchAll(/<Part>([\s\S]*?)<\/Part>/g)) {
+      parts.push({ n: Number(xmlTag(m[1]!, "PartNumber")), etag: xmlTag(m[1]!, "ETag"), size: Number(xmlTag(m[1]!, "Size")) });
+    }
+    if (!/<IsTruncated>true<\/IsTruncated>/.test(xml)) break;
+    marker = xmlTag(xml, "NextPartNumberMarker");
+    if (!marker) break;
+  }
+  parts.sort((a, b) => a.n - b.n);
+  const encMeta = parseEncMeta(body.encMeta);
+  const sum = parts.reduce((a, x) => a + x.size, 0);
+  if (!parts.length || (body.partCount && parts.length !== Number(body.partCount)) || (!encMeta && sum !== size)) {
+    return Response.json({ error: "有分片没传完，请重新上传" }, { status: 400 });
+  }
+  const esc = (x: string) => x.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+  const xmlBody = "<CompleteMultipartUpload>" + parts.map((x) =>
+    `<Part><PartNumber>${x.n}</PartNumber><ETag>${esc(x.etag)}</ETag></Part>`).join("") + "</CompleteMultipartUpload>";
+  const r = await blompFetch(cfg, "POST", id, { query: { uploadId }, body: xmlBody,
+    headers: { "content-type": "application/xml" } });
+  const respXml = await r.text().catch(() => "");
+  if (!r.ok || /<Error>/.test(respXml)) return Response.json({ error: "Blomp 合并分片失败，请重试上传" }, { status: 502 });
+  const head = await blompHead(cfg, id);
+  if (!head.ok) return Response.json({ error: "文件合并后核对失败，请重试上传" }, { status: 502 });
+  const metaSize = encMeta ? size : (head.size > 0 ? head.size : size);
+  const rows = (await sql`
+    INSERT INTO file_meta (id, name, mime, size, folder, storage, enc_meta)
+    VALUES (${id}, ${name}, ${mimeOf(name, body.type)}, ${metaSize}, ${target.folder}, ${"blomp"}, ${encMeta})
+    ON CONFLICT (id) DO NOTHING RETURNING id`) as { id: string }[];
+  if (!rows.length) return Response.json({ error: "文件已登记" }, { status: 409 });
+  if (!encMeta) await sniffAfterUpload(id, name, mimeOf(name, body.type), null, "blomp");
+  return Response.json({ id });
 }
 
 // 直传完成后浏览器回来登记：确认文件真的在桶里，再把信息写进数据库
@@ -6681,6 +6833,10 @@ Bun.serve({
       if (req.method === "POST" && path === "/upload") return await handleUpload(req);
       if (req.method === "POST" && path === "/upload-url") return await handleUploadUrl(req);
       if (req.method === "POST" && path === "/complete") return await handleComplete(req);
+      if (req.method === "POST" && path === "/blomp-mp/start") return await handleBlompMpStart(req);
+      if (req.method === "POST" && path === "/blomp-mp/part-url") return await handleBlompMpPartUrl(req);
+      if (req.method === "POST" && path === "/blomp-mp/complete") return await handleBlompMpComplete(req);
+      if (req.method === "POST" && path === "/blomp-mp/abort") return await handleBlompMpAbort(req);
       if (req.method === "POST" && path === "/complete-chunked") return await handleCompleteChunked(req);
       if (req.method === "POST" && path === "/chunk-cleanup") return await handleChunkCleanup(req);
       if (req.method === "GET" && path.startsWith("/parts/")) return await handleParts(path.slice(7), req);
