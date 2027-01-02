@@ -8,6 +8,10 @@ import {
   officeKind, isLegacyOffice, extractOffice, applyOfficeEdits, OFFICE_MAX_BYTES,
   type OfficeEdit,
 } from "./office.ts";
+import {
+  sniffBytes, decodeText, extOf, needsSniff, kindFromNameMime, officeKindFromMime,
+  type SniffResult,
+} from "./sniff.ts";
 
 const { db, store } = service.load();
 const sql = new SQL({ url: db.url, max: 1, idleTimeout: 10, prepare: false });
@@ -1701,20 +1705,33 @@ function listHtml(list) {
   return h;
 }
 
+function extOf(name) {
+  var t = (name || '').trim();
+  var m = /\.([a-z0-9]{1,10})$/i.exec(t);
+  return (m && t.length > m[0].length) ? m[1].toLowerCase() : '';
+}
 function kind(f) {
-  var ext = (f.name.split('.').pop() || '').toLowerCase();
-  if (f.mime.indexOf('image/') === 0 || ['png','jpg','jpeg','gif','webp','svg','bmp','ico','heic','heif','avif'].indexOf(ext) >= 0) return 'image';
-  if (f.mime.indexOf('video/') === 0 || ['mp4','mov','mkv','webm','avi','m4v'].indexOf(ext) >= 0) return 'video';
-  if (f.mime.indexOf('audio/') === 0 || ['mp3','wav','flac','ogg','m4a','aac'].indexOf(ext) >= 0) return 'audio';
-  if (ext === 'pdf' || f.mime === 'application/pdf') return 'pdf';
+  var ext = extOf(f.name);
+  var mime = f.mime || '';
+  if (mime.indexOf('image/') === 0 || ['png','jpg','jpeg','gif','webp','svg','bmp','ico','heic','heif','avif'].indexOf(ext) >= 0) return 'image';
+  if (mime.indexOf('video/') === 0 || ['mp4','mov','mkv','webm','avi','m4v'].indexOf(ext) >= 0) return 'video';
+  if (mime.indexOf('audio/') === 0 || ['mp3','wav','flac','ogg','m4a','aac'].indexOf(ext) >= 0) return 'audio';
+  if (ext === 'pdf' || mime === 'application/pdf') return 'pdf';
+  if (ext === 'zip' || mime === 'application/zip') return 'zip';
+  if (mime.indexOf('officedocument') >= 0 || ['docx','pptx','xlsx'].indexOf(ext) >= 0) return 'office';
+  if (mime.indexOf('text/') === 0 || ['txt','md','log','csv','json'].indexOf(ext) >= 0) return 'text';
   return 'file';
 }
 function icon(f) {
-  var ext = (f.name.split('.').pop() || '').toLowerCase();
+  var ext = extOf(f.name);
+  var mime = f.mime || '';
   var k = kind(f);
   if (k === 'audio') return '🎵';
   if (k === 'pdf') return '📕';
-  if (['zip','rar','7z','tar','gz'].indexOf(ext) >= 0) return '🗜️';
+  if (k === 'zip' || ['rar','7z','tar','gz'].indexOf(ext) >= 0) return '🗜️';
+  if (k === 'text') return '📄';
+  if (k === 'office') return mime.indexOf('presentation') >= 0 || ext === 'pptx' ? '📽️'
+    : mime.indexOf('spreadsheet') >= 0 || ext === 'xlsx' ? '📊' : '📄';
   if (['doc','docx','txt','md'].indexOf(ext) >= 0) return '📄';
   if (['xls','xlsx','csv'].indexOf(ext) >= 0) return '📊';
   if (['ppt','pptx'].indexOf(ext) >= 0) return '📽️';
@@ -1991,7 +2008,7 @@ function tileHtml(f) {
     '<button type="button" class="dots" data-menu="' + f.id + '" title="操作">···</button></div></div>';
 }
 function rowHtml(f) {
-  var openable = (kind(f) === 'audio' || kind(f) === 'pdf' || /\.(txt|md|csv|docx|pptx|xlsx)$/i.test(f.name));
+  var openable = true; // 未知/无后缀文件点击时自动识别类型再打开
   return '<div class="row' + selCls(f) + '" data-file="' + f.id + '"><span class="sel-check">✓</span>' +
     '<div class="ico"' + (openable ? ' data-open="' + f.id + '" style="cursor:pointer"' : '') + '>' + icon(f) + '</div>' +
     '<div class="meta"' + (openable ? ' data-open="' + f.id + '" style="cursor:pointer"' : '') + '><div class="name" title="' + esc(f.name) + '">' + esc(f.name) + '</div>' +
@@ -2042,7 +2059,7 @@ function openViewer(id) {
   // 切换范围按当前页面：媒体页只切媒体、回收站只切回收站、云盘按筛选、主页全部
   viewList = FILES.filter(function (f) {
     var k = kind(f);
-    if (k === 'file') return false;
+    if (k !== 'image' && k !== 'video' && k !== 'audio' && k !== 'pdf') return false;
     if (currentView === 'trash') return !!f.deleted;
     if (f.deleted) return false;
     if (currentView === 'media') return (k === 'image' || k === 'video') && !inLockedFolder(f);
@@ -2125,13 +2142,13 @@ var actFile = null;
 function fileById(id) { return FILES.find(function (x) { return x.id === id; }); }
 function showDetail(f) {
   var fo = f.folder && folderById(f.folder);
-  var ext = (f.name.split('.').pop() || '').toUpperCase();
+  var ext = extOf(f.name).toUpperCase();
   var d = new Date(f.created);
   var when = d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate() + ' ' +
     String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
   var rows = [
     ['大小', fmtSize(f.size) + '（' + f.size.toLocaleString() + ' 字节）'],
-    ['类型', (ext ? ext + ' · ' : '') + (f.mime || kind(f))],
+    ['类型', (!f.mime || f.mime === 'application/octet-stream') ? '未识别（点文件自动识别）' : (ext ? ext + ' · ' : '') + f.mime],
     ['上传时间', when],
     ['所在位置', fo ? '📁 ' + fo.name : '📂 未分类'],
     ['收藏', f.fav ? '⭐ 已收藏' : '未收藏'],
@@ -2167,12 +2184,13 @@ function openActionSheet(f) {
     item('download', '⬇️', '下载');
     item('rename', '✏️', '重命名');
     item('tags', '🏷️', '打标签' + ((f.tags && f.tags.length) ? '（' + f.tags.join(' / ') + '）' : ''));
-    if (/\.(txt|md|csv)$/i.test(f.name)) item('edit', '📝', '编辑文本');
-    if (/\.(docx|pptx|xlsx)$/i.test(f.name)) item('office', '✏️', '编辑 Office');
-    else if (/\.(doc|ppt|xls)$/i.test(f.name)) item('office-legacy', '✏️', '编辑 Office（老格式）');
+    if (k === 'text') item('edit', '📝', '编辑文本');
+    if (k === 'office') item('office', '✏️', '编辑 Office');
+    else if (/\.(doc|ppt|xls)$/i.test(f.name) || f.mime === 'application/msword') item('office-legacy', '✏️', '编辑 Office（老格式）');
+    if (k === 'file') item('sniff-open', '🔍', '识别并打开');
     item('copy', '📄', '复制到…');
     item('zip', '🗜️', '压缩为 ZIP');
-    if (/\.zip$/i.test(f.name)) item('unzip', '📂', '解压到文件夹');
+    if (k === 'zip') item('unzip', '📂', '解压预览 / 解压');
     else if (/\.(rar|7z|tar|gz)$/i.test(f.name)) item('unzip-unsupported', '📂', '解压（仅支持 ZIP）');
     item('move', '✂️', '剪切（移动）到…');
     item('locate', '📍', '定位到所在文件夹');
@@ -2220,6 +2238,7 @@ document.getElementById('act-body').addEventListener('click', function (e) {
   else if (act === 'copy') openPosSheet('copy', null, f);
   else if (act === 'locate') locateFile(f);
   else if (act === 'edit') openEditor(f);
+  else if (act === 'sniff-open') openFileSmart(f);
   else if (act === 'office') openOfficeEditor(f);
   else if (act === 'office-legacy') toast('doc/ppt/xls 是老格式，不能直接在线改。用 WPS/Office 打开后另存为 docx/pptx/xlsx 再上传，就能在这里改了', 6000);
   else if (act === 'zip') zipFilesFlow([f]);
@@ -2727,6 +2746,35 @@ async function toggleFav(f) {
     if (document.getElementById('viewer').classList.contains('open')) showCurrent();
   } catch (e) { toast('操作失败，稍后再试'); }
 }
+// 点文件统一入口：已知类型直接打开；未知/无后缀先让服务器嗅探内容再打开
+async function openFileSmart(f) {
+  var k = kind(f);
+  if (f.deleted) {
+    if (k === 'image' || k === 'video' || k === 'audio' || k === 'pdf') openViewer(f.id);
+    else toast('这个文件在回收站里，先恢复到云盘再打开');
+    return;
+  }
+  if (k === 'text') { openEditor(f); return; }
+  if (k === 'office') { openOfficeEditor(f); return; }
+  if (k === 'zip') { unzipFlow(f); return; }
+  if (k === 'image' || k === 'video' || k === 'audio' || k === 'pdf') { openViewer(f.id); return; }
+  // 未知类型（多半无后缀）：嗅探内容，识别后回写 mime 并按真实类型打开
+  toast('正在识别「' + f.name + '」的类型…');
+  try {
+    var j = await folderApi('/sniff', { fileId: f.id });
+    f.mime = j.mime;
+    renderAll();
+    if (j.kind === 'text') { toast('识别为' + j.label + '，打开编辑'); openEditor(f); }
+    else if (j.kind === 'office') { toast('识别为' + j.label); openOfficeEditor(f); }
+    else if (j.kind === 'zip') { toast('识别为 ZIP 压缩包'); unzipFlow(f); }
+    else if (j.kind === 'image' || j.kind === 'video' || j.kind === 'audio' || j.kind === 'pdf') {
+      toast('识别为' + j.label); openViewer(f.id);
+    }
+    else if (j.kind === 'legacy-office') toast('识别为老格式 Office（doc/xls/ppt），不能直接在线改。用 WPS/Office 另存为 docx/pptx/xlsx 再上传', 6000);
+    else if (j.kind === 'archive') toast('识别为' + j.label + '，云盘只支持解压 ZIP，这个请下载后用解压软件打开', 6000);
+    else { toast('识别不出这个文件的类型，可以下载后用对应软件打开', 5200); showDetail(f); }
+  } catch (e) { toast(e.message); }
+}
 document.addEventListener('click', function (e) {
   var fav = e.target.closest('[data-fav]');
   if (fav) {
@@ -2750,8 +2798,7 @@ document.addEventListener('click', function (e) {
   var open = e.target.closest('[data-open]');
   if (open) {
     var of = fileById(open.dataset.open);
-    if (of && /\.(txt|md|csv)$/i.test(of.name) && !of.deleted) { openEditor(of); return; }
-    if (of && /\.(docx|pptx|xlsx)$/i.test(of.name) && !of.deleted) { openOfficeEditor(of); return; }
+    if (of) { openFileSmart(of); return; }
     openViewer(open.dataset.open); return;
   }
   var del = e.target.closest('[data-del]');
@@ -3534,8 +3581,9 @@ async function tagsFlow(f) {
   } catch (e) { toast(e.message); }
 }
 function isDoc(f) {
-  var ext = (f.name.split('.').pop() || '').toLowerCase();
-  return kind(f) === 'pdf' || ['txt','md','doc','docx','xls','xlsx','csv','ppt','pptx','rtf','odt','epub'].indexOf(ext) >= 0;
+  var ext = extOf(f.name);
+  var k = kind(f);
+  return k === 'pdf' || k === 'text' || k === 'office' || ['doc','xls','ppt','rtf','odt','epub'].indexOf(ext) >= 0;
 }
 function catMatch(f, cat) {
   if (cat === 'doc') return isDoc(f);
@@ -4424,13 +4472,18 @@ ${THEME_WIRE}
 // iPhone 的 HEVC .mov / HEIC 照片 type 经常为空，按扩展名补 mime，别拒绝
 function mimeOf(name: string, type?: string | null): string {
   if (type && type !== "application/octet-stream") return type;
-  const ext = (name.split(".").pop() || "").toLowerCase();
+  const ext = extOf(name); // 无后缀时为 ''，不再把整名当扩展名
   const map: Record<string, string> = {
     mov: "video/quicktime", mp4: "video/mp4", m4v: "video/x-m4v", mkv: "video/x-matroska",
     webm: "video/webm", avi: "video/x-msvideo", heic: "image/heic", heif: "image/heif",
     jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif",
     webp: "image/webp", avif: "image/avif", mp3: "audio/mpeg", m4a: "audio/mp4",
     wav: "audio/wav", pdf: "application/pdf",
+    txt: "text/plain", md: "text/plain", log: "text/plain", csv: "text/csv", json: "text/plain",
+    zip: "application/zip",
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   };
   return map[ext] || "application/octet-stream";
 }
@@ -4477,6 +4530,7 @@ async function handleUpload(req: Request): Promise<Response> {
   }
   if (!(await s3.file(id).exists())) return Response.json({ error: "文件保存失败，请重试" }, { status: 500 });
   await sql`INSERT INTO file_meta (id, name, mime, size, folder) VALUES (${id}, ${name}, ${mime}, ${size}, ${target.folder})`;
+  await sniffAfterUpload(id, name, mime);
   return Response.json({ id });
 }
 
@@ -4535,6 +4589,7 @@ async function handleCompleteChunked(req: Request): Promise<Response> {
     INSERT INTO file_meta (id, name, mime, size, folder, parts)
     VALUES (${id}, ${name}, ${mimeOf(name, body.type)}, ${size}, ${target.folder}, ${JSON.stringify(parts)})
   `;
+  await sniffAfterUpload(id, name, mimeOf(name, body.type), JSON.stringify(parts));
   return Response.json({ id });
 }
 
@@ -4591,6 +4646,7 @@ async function handleComplete(req: Request): Promise<Response> {
     ON CONFLICT (id) DO NOTHING RETURNING id
   `) as { id: string }[];
   if (rows.length === 0) return Response.json({ error: "文件已登记" }, { status: 409 });
+  await sniffAfterUpload(id, name, mimeOf(name, body.type));
   return Response.json({ id });
 }
 
@@ -4676,6 +4732,16 @@ async function handleFile(id: string, req: Request, inline: boolean): Promise<Re
   }[];
   if (rows.length === 0) return new Response("文件不存在", { status: 404 });
   const f = rows[0]!;
+  // 无后缀/octet-stream 文件先嗅探回写真实类型，内联预览才不会被浏览器当下载
+  if (needsSniff(f.name, f.mime)) {
+    try {
+      const r = sniffBytes(await readFileHead({ id, parts: f.parts }));
+      if (r.mime !== f.mime) {
+        f.mime = r.mime;
+        try { await sql`UPDATE file_meta SET mime = ${r.mime} WHERE id = ${id}`; } catch {}
+      }
+    } catch {}
+  }
   const parts = parseParts(f.parts);
   if (parts) {
     // 分片大文件不在线播放/预览；下载时服务端按顺序流式拼接各片（浏览器拼接失败时的兜底，
@@ -4689,6 +4755,9 @@ async function handleFile(id: string, req: Request, inline: boolean): Promise<Re
   const disposition = `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(f.name)}`;
   // 缩略图和大图会反复看：允许浏览器私有缓存（id 唯一、内容永不变），省下载流量
   const cache = inline ? "private, max-age=604800, immutable" : "private, no-store";
+  // SVG 内联打开时禁脚本（文件内容不可信，不能借云盘域名执行）
+  const fileSec = f.mime === "image/svg+xml"
+    ? { ...SEC_HEADERS, "content-security-policy": "sandbox" } : SEC_HEADERS;
   // 视频要能拖进度条，浏览器会发 Range 请求，只返回请求的那一段
   const range = req.headers.get("range");
   const m = range?.match(/^bytes=(\d*)-(\d*)$/);
@@ -4706,7 +4775,7 @@ async function handleFile(id: string, req: Request, inline: boolean): Promise<Re
     return new Response(obj.slice(start, end + 1).stream(), {
       status: 206,
       headers: {
-        ...SEC_HEADERS,
+        ...fileSec,
         "content-type": f.mime,
         "content-length": String(end - start + 1),
         "content-range": `bytes ${start}-${end}/${total}`,
@@ -4718,7 +4787,7 @@ async function handleFile(id: string, req: Request, inline: boolean): Promise<Re
   }
   return new Response(obj.stream(), {
     headers: {
-      ...SEC_HEADERS,
+      ...fileSec,
       "content-type": f.mime,
       "content-length": String(total),
       "accept-ranges": "bytes",
@@ -5016,6 +5085,47 @@ async function getFileRow(id: string): Promise<FileRow | null> {
 function isTextName(name: string, mime: string): boolean {
   return /\.(txt|md|log|csv|json)$/i.test(name) || mime.startsWith("text/");
 }
+
+// ---------- 无后缀文件嗅探（见 sniff.ts）----------
+// 只读头部 64KB 判定，不把大文件读进内存；判定出具体类型就回写 mime，
+// 文件名不动。之后图标/分类/打开方式都按新 mime 走，不必每次重嗅。
+const SNIFF_HEAD = 65536;
+async function readFileHead(row: { id: string; parts: string | null }, n = SNIFF_HEAD): Promise<Uint8Array> {
+  const parts = parseParts(row.parts);
+  const key = parts ? parts[0]!.key : row.id;
+  return new Uint8Array(await s3.file(key).slice(0, n).arrayBuffer());
+}
+async function sniffRow(row: FileRow): Promise<SniffResult> {
+  if (!needsSniff(row.name, row.mime)) return kindFromNameMime(row.name, row.mime);
+  const r = sniffBytes(await readFileHead(row));
+  if (r.mime !== row.mime) {
+    try { await sql`UPDATE file_meta SET mime = ${r.mime} WHERE id = ${row.id}`; } catch {}
+    row.mime = r.mime;
+  }
+  return r;
+}
+// 上传登记后顺手嗅探一次（失败不影响上传结果，点击时还会再嗅）
+async function sniffAfterUpload(id: string, name: string, mime: string, partsJson?: string | null): Promise<void> {
+  if (!needsSniff(name, mime)) return;
+  try {
+    const r = sniffBytes(await readFileHead({ id, parts: partsJson ?? null }));
+    if (r.mime !== mime) await sql`UPDATE file_meta SET mime = ${r.mime} WHERE id = ${id}`;
+  } catch {}
+}
+// 点击未知文件时前端先调这个：识别类型并回写 mime，再按 kind 打开
+async function handleSniff(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { fileId?: string };
+  const row = await getFileRow((body.fileId ?? "").trim());
+  if (!row) return Response.json({ error: "文件不存在" }, { status: 404 });
+  if (await fileLockedFor(req, row.id))
+    return Response.json({ error: "这个文件在上锁文件夹里，先解锁再操作" }, { status: 403 });
+  try {
+    const r = await sniffRow(row);
+    return Response.json({ ok: true, kind: r.kind, mime: r.mime, label: r.label, encoding: r.encoding ?? null });
+  } catch (e) {
+    return Response.json({ error: "识别失败：" + (e instanceof Error ? e.message : "稍后再试") }, { status: 500 });
+  }
+}
 async function handleTextCreate(req: Request): Promise<Response> {
   const body = (await req.json().catch(() => ({}))) as { name?: string; folder?: string };
   let name = (body.name ?? "").trim().slice(0, 200) || "新建文本文档.txt";
@@ -5041,10 +5151,18 @@ async function handleTextGet(req: Request, id: string): Promise<Response> {
   if (!row) return Response.json({ error: "文件不存在" }, { status: 404 });
   if (await fileLockedFor(req, id))
     return Response.json({ error: "这个文件在上锁文件夹里，先解锁再操作" }, { status: 403 });
-  if (!isTextName(row.name, row.mime)) return Response.json({ error: "不是文本文档" }, { status: 400 });
   if (Number(row.size) > TEXT_MAX) return Response.json({ error: "文件超过 2MB，不能在线编辑，请下载查看" }, { status: 400 });
   const bytes = await readFileBytes(row);
-  return Response.json({ ok: true, name: row.name, content: new TextDecoder().decode(bytes) });
+  // 无后缀文件按内容判定：是文本（UTF-8/GBK/UTF-16）就打开编辑，并回写 mime
+  const t = decodeText(bytes);
+  if (!t) {
+    const r = sniffBytes(bytes);
+    return Response.json({ error: "这个文件识别为「" + r.label + "」，不是文本，不能用文本编辑打开" }, { status: 400 });
+  }
+  if (row.mime !== "text/plain") {
+    try { await sql`UPDATE file_meta SET mime = ${"text/plain"} WHERE id = ${row.id}`; } catch {}
+  }
+  return Response.json({ ok: true, name: row.name, content: t.text, encoding: t.encoding });
 }
 async function handleTextSave(req: Request): Promise<Response> {
   const body = (await req.json().catch(() => ({}))) as { fileId?: string; content?: string };
@@ -5052,13 +5170,21 @@ async function handleTextSave(req: Request): Promise<Response> {
   if (!row) return Response.json({ error: "文件不存在" }, { status: 404 });
   if (await fileLockedFor(req, row.id))
     return Response.json({ error: "这个文件在上锁文件夹里，先解锁再操作" }, { status: 403 });
-  if (!isTextName(row.name, row.mime)) return Response.json({ error: "不是文本文档" }, { status: 400 });
   if (parseParts(row.parts)) return Response.json({ error: "分片大文件不能在线编辑" }, { status: 400 });
+  if (!isTextName(row.name, row.mime)) {
+    // 无后缀文件：原内容确是文本才允许保存，防把二进制文件冲掉
+    if (Number(row.size) > TEXT_MAX) return Response.json({ error: "不是文本文档" }, { status: 400 });
+    const old = await readFileBytes(row);
+    if (!decodeText(old)) {
+      const r = sniffBytes(old);
+      return Response.json({ error: "这个文件识别为「" + r.label + "」，不是文本，未保存" }, { status: 400 });
+    }
+  }
   const bytes = new TextEncoder().encode(String(body.content ?? ""));
   if (bytes.length > TEXT_MAX) return Response.json({ error: "内容超过 2MB 上限，未保存" }, { status: 400 });
   try {
     await putObject(row.id, bytes, "text/plain; charset=utf-8");
-    await sql`UPDATE file_meta SET size = ${bytes.length} WHERE id = ${row.id}`;
+    await sql`UPDATE file_meta SET size = ${bytes.length}, mime = ${"text/plain"} WHERE id = ${row.id}`;
     return Response.json({ ok: true, size: bytes.length });
   } catch (e) {
     return Response.json({ error: "保存失败：" + (e instanceof Error ? e.message : "稍后再试") }, { status: 500 });
@@ -5079,7 +5205,14 @@ async function officeRowOrError(
     return { res: Response.json({ error: "这个文件在上锁文件夹里，先解锁再操作" }, { status: 403 }) };
   if (isLegacyOffice(row.name))
     return { res: Response.json({ error: "doc/ppt/xls 是老格式，不能直接在线改。用 WPS/Office 打开后另存为 docx/pptx/xlsx 再上传，就能在这里改了" }, { status: 400 }) };
-  const kind = officeKind(row.name);
+  // 无后缀 Office 文件按内容嗅探（ZIP 容器里的 word/ppt/xl 部件）
+  let kind = officeKind(row.name) || officeKindFromMime(row.mime);
+  if (!kind && needsSniff(row.name, row.mime)) {
+    const r = await sniffRow(row);
+    if (r.kind === "legacy-office")
+      return { res: Response.json({ error: "这个文件识别为老格式 Office（doc/xls/ppt），不能直接在线改。用 WPS/Office 打开后另存为 docx/pptx/xlsx 再上传，就能在这里改了" }, { status: 400 }) };
+    kind = officeKindFromMime(r.mime);
+  }
   if (!kind) return { res: Response.json({ error: "不是可在线编辑的 Office 文件（只支持 docx/pptx/xlsx）" }, { status: 400 }) };
   if (parseParts(row.parts))
     return { res: Response.json({ error: "分片大文件不能在线编辑" }, { status: 400 }) };
@@ -5382,8 +5515,14 @@ async function zipRowOrError(req: Request, fileId: string): Promise<{ row: FileR
   if (!row) return { res: Response.json({ error: "文件不存在" }, { status: 404 }) };
   if (await fileLockedFor(req, row.id))
     return { res: Response.json({ error: "这个文件在上锁文件夹里，先解锁再操作" }, { status: 403 }) };
-  if (!/\.zip$/i.test(row.name))
-    return { res: Response.json({ error: "只支持解压 ZIP，其他格式（rar/7z/tar 等）暂不支持" }, { status: 400 }) };
+  if (!/\.zip$/i.test(row.name) && row.mime !== "application/zip") {
+    // 无后缀压缩包按内容嗅探；嗅出 Office 的引导去编辑，别把部件解出来
+    const r = needsSniff(row.name, row.mime) ? await sniffRow(row) : kindFromNameMime(row.name, row.mime);
+    if (r.kind === "office")
+      return { res: Response.json({ error: "这个文件识别为「" + r.label + "」，点文件就能在线编辑，不用解压" }, { status: 400 }) };
+    if (r.kind !== "zip")
+      return { res: Response.json({ error: "这个文件识别为「" + r.label + "」，只支持解压 ZIP，其他格式暂不支持" }, { status: 400 }) };
+  }
   if (Number(row.size) > ZIP_MAX_TOTAL)
     return { res: Response.json({ error: "压缩包超过 200MB 上限，未解压" }, { status: 400 }) };
   return { row };
@@ -5439,10 +5578,13 @@ async function handleZipExtract(req: Request): Promise<Response> {
       throwIfAborted(req);
       const id = newId();
       const name = dedupeName(e.name, used);
-      await putObject(id, e.data, mimeOf(name, null));
+      // 解压出的无后缀文件同样按内容判定类型
+      const em = mimeOf(name, null);
+      const entryMime = needsSniff(name, em) ? sniffBytes(e.data.subarray(0, SNIFF_HEAD)).mime : em;
+      await putObject(id, e.data, entryMime);
       const ins = (await sql`
         INSERT INTO file_meta (id, name, mime, size, folder, parts)
-        VALUES (${id}, ${name}, ${mimeOf(name, null)}, ${e.data.length}, ${folderId}, ${null})
+        VALUES (${id}, ${name}, ${entryMime}, ${e.data.length}, ${folderId}, ${null})
         RETURNING id, name, mime, size, created_at, fav, deleted_at, folder, parts
       `) as FileRow[];
       done.push(ins[0]!);
@@ -6136,6 +6278,7 @@ Bun.serve({
       if (req.method === "POST" && path === "/zip/create") return await handleZipCreate(req);
       if (req.method === "POST" && path === "/zip/preview") return await handleZipPreview(req);
       if (req.method === "POST" && path === "/zip/extract") return await handleZipExtract(req);
+      if (req.method === "POST" && path === "/sniff") return await handleSniff(req);
       if (req.method === "POST" && path === "/tags") return await handleTags(req);
       if (req.method === "POST" && path === "/dedupe/scan") return await handleDedupeScan(req);
       if (req.method === "GET" && path === "/contacts/list") return await handleContactsList();
