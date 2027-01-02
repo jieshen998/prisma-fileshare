@@ -3709,7 +3709,7 @@ async function uploadOne(file, row, folder, opts) {
     try { var enc = await encEncryptFile(file, opts.encPw, row); upFile = enc.blob; encMeta = enc.meta; }
     catch (e) { row.classList.add('err'); setPct(row, 100, '加密失败，未上传'); return false; }
   }
-  if (opts.storage === 'blomp' && upFile.size > 64 * 1024 * 1024)
+  if (opts.storage === 'blomp' && upFile.size > 8 * 1024 * 1024)
     return uploadBlompMultipart(upFile, row, folder, opts, file.name, file.type, file.size, encMeta);
   if (opts.storage !== 'blomp' && upFile.size > CHUNK_THRESHOLD) return uploadChunked(file, row, folder);
   var origName = arguments[0].name, origType = arguments[0].type, origSize = arguments[0].size;
@@ -3745,11 +3745,40 @@ async function uploadOne(file, row, folder, opts) {
   }
 }
 
-// Blomp 大文件：16MB 分片直传，单片失败自动重试 3 次，进度按总字节
+// Blomp 大文件：8MB 分片经服务端转发（Blomp 无 CORS，浏览器直传会被拦），3 片并行，单片重试 3 次
+function putPartViaServer(mp, partNumber, blob, onProgress) {
+  return new Promise(function (resolve, reject) {
+    var xhr = new XMLHttpRequest();
+    xhr.open('POST', '/blomp-mp/part?id=' + encodeURIComponent(mp.id) +
+      '&uploadId=' + encodeURIComponent(mp.uploadId) + '&partNumber=' + partNumber);
+    xhr.setRequestHeader('content-type', 'application/octet-stream');
+    var stall = setTimeout(function () { xhr.abort(); reject(new Error('stall')); }, 90000);
+    xhr.upload.onprogress = function (e) {
+      clearTimeout(stall);
+      stall = setTimeout(function () { xhr.abort(); reject(new Error('stall')); }, 90000);
+      if (onProgress) onProgress(e.loaded);
+    };
+    xhr.onload = function () { clearTimeout(stall);
+      if (xhr.status >= 200 && xhr.status < 300) resolve();
+      else { var m=''; try { m = JSON.parse(xhr.responseText).error || ''; } catch (e) {}
+        reject(new Error(m || ('part' + xhr.status))); } };
+    xhr.onerror = function () { clearTimeout(stall); reject(new Error('network')); };
+    xhr.onabort = function () { clearTimeout(stall); reject(new Error('abort')); };
+    xhr.send(blob);
+  });
+}
 async function uploadBlompMultipart(file, row, folder, opts, origName, origType, origSize, encMeta) {
-  var PART = 16 * 1024 * 1024;
+  var PART = 8 * 1024 * 1024;
   var totalParts = Math.ceil(file.size / PART);
-  var doneBytes = 0, mp = null;
+  var doneBytes = 0, mp = null, nextPart = 0, failed = null;
+  var inflight = {};
+  function progress() {
+    var loaded = doneBytes;
+    for (var k in inflight) loaded += inflight[k];
+    var pct = Math.min(99, Math.round(loaded / file.size * 100));
+    setPct(row, pct, pct + '%（已传 ' + Math.round(doneBytes / 1048576) + '/' +
+      Math.round(file.size / 1048576) + ' MB，共 ' + totalParts + ' 片）');
+  }
   setPct(row, 1, '大文件分片上传到 Blomp（共 ' + totalParts + ' 片）…');
   try {
     var sr = await fetchTimeout('/blomp-mp/start', { method: 'POST',
@@ -3757,31 +3786,29 @@ async function uploadBlompMultipart(file, row, folder, opts, origName, origType,
       body: JSON.stringify({ name: origName, size: file.size, folder: folder || '' }) });
     if (!sr.ok) { var se = await sr.json().catch(function(){return{};}); throw new Error(se.error || 'start'); }
     mp = await sr.json();
-    for (var i = 0; i < totalParts; i++) {
-      var blob = file.slice(i * PART, Math.min((i + 1) * PART, file.size));
-      var okPart = false, lastErr = null;
-      for (var attempt = 0; attempt < 3 && !okPart; attempt++) {
-        try {
-          var ur = await fetchTimeout('/blomp-mp/part-url', { method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ id: mp.id, uploadId: mp.uploadId, partNumber: i + 1 }) });
-          if (!ur.ok) throw new Error('url');
-          var uj = await ur.json();
-          var base = doneBytes;
-          await putDirect(uj.url, blob, function (loaded) {
-            var pct = Math.round((base + loaded) / file.size * 100);
-            setPct(row, pct, pct + '%（第 ' + (i + 1) + '/' + totalParts + ' 片）');
-          });
-          okPart = true;
-        } catch (e) {
-          lastErr = e;
-          if (attempt < 2) { setPct(row, Math.round(doneBytes / file.size * 100), '第 ' + (i + 1) + ' 片没传上，自动重试…');
-            await new Promise(function (res) { setTimeout(res, 1500 * (attempt + 1)); }); }
+    async function worker() {
+      while (!failed) {
+        var i = nextPart++;
+        if (i >= totalParts) return;
+        var blob = file.slice(i * PART, Math.min((i + 1) * PART, file.size));
+        var okPart = false, lastErr = null;
+        for (var attempt = 0; attempt < 3 && !okPart && !failed; attempt++) {
+          try {
+            inflight[i] = 0;
+            await putPartViaServer(mp, i + 1, blob, function (loaded) { inflight[i] = loaded; progress(); });
+            okPart = true;
+          } catch (e) {
+            lastErr = e; inflight[i] = 0;
+            if (attempt < 2) await new Promise(function (res) { setTimeout(res, 1500 * (attempt + 1)); });
+          }
         }
+        delete inflight[i];
+        if (!okPart) { failed = lastErr || new Error('part'); return; }
+        doneBytes += blob.size; progress();
       }
-      if (!okPart) throw lastErr || new Error('part');
-      doneBytes += blob.size;
     }
+    await Promise.all([worker(), worker(), worker()]);
+    if (failed) throw failed;
     setPct(row, 99, '合并分片中…');
     var cr = await fetchTimeout('/blomp-mp/complete', { method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -5075,6 +5102,31 @@ async function handleBlompMpPartUrl(req: Request): Promise<Response> {
   const cfg = await loadBlompCfg();
   if (!cfg) return Response.json({ error: "Blomp 仓库还没配置" }, { status: 400 });
   return Response.json({ url: blompPresign(cfg, "PUT", id, 3600, { partNumber: String(partNumber), uploadId }) });
+}
+async function handleBlompMpPart(req: Request): Promise<Response> {
+  // Blomp 端点无 CORS 头，浏览器直传分片会被预检拦下；分片改经本服务端流式转发（8MB/片，单请求短）
+  const u = new URL(req.url);
+  const id = u.searchParams.get("id") ?? ""; const uploadId = u.searchParams.get("uploadId") ?? "";
+  const partNumber = Number(u.searchParams.get("partNumber") ?? 0);
+  if (!ID_RE.test(id) || !uploadId || !(partNumber >= 1 && partNumber <= 10000) || !req.body)
+    return Response.json({ error: "分片信息不对" }, { status: 400 });
+  const declared = Number(req.headers.get("content-length") || 0);
+  if (!(declared > 0) || declared > 32 * 1024 * 1024)
+    return Response.json({ error: "分片大小不对" }, { status: 400 });
+  const cfg = await loadBlompCfg();
+  if (!cfg) return Response.json({ error: "Blomp 仓库还没配置" }, { status: 400 });
+  let size = 0;
+  const counter = new TransformStream({ transform(chunk, controller) {
+    size += chunk.byteLength; if (size > declared) throw new Error("too-large"); controller.enqueue(chunk);
+  }});
+  const r = await blompFetch(cfg, "PUT", id, {
+    query: { partNumber: String(partNumber), uploadId },
+    body: req.body.pipeThrough(counter),
+    headers: { "content-length": String(declared) },
+  });
+  if (!r.ok) { const t = await r.text().catch(() => "");
+    return Response.json({ error: "Blomp 没收下这一片（" + r.status + "），自动重试中" }, { status: 502 }); }
+  return Response.json({ ok: true, etag: r.headers.get("etag") || "", size });
 }
 async function handleBlompMpAbort(req: Request): Promise<Response> {
   const body = (await req.json().catch(() => ({}))) as { id?: string; uploadId?: string };
@@ -6835,6 +6887,7 @@ Bun.serve({
       if (req.method === "POST" && path === "/complete") return await handleComplete(req);
       if (req.method === "POST" && path === "/blomp-mp/start") return await handleBlompMpStart(req);
       if (req.method === "POST" && path === "/blomp-mp/part-url") return await handleBlompMpPartUrl(req);
+      if (req.method === "POST" && path === "/blomp-mp/part") return await handleBlompMpPart(req);
       if (req.method === "POST" && path === "/blomp-mp/complete") return await handleBlompMpComplete(req);
       if (req.method === "POST" && path === "/blomp-mp/abort") return await handleBlompMpAbort(req);
       if (req.method === "POST" && path === "/complete-chunked") return await handleCompleteChunked(req);
