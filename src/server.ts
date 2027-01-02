@@ -4,6 +4,10 @@
 import { SQL } from "bun";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 import service from "./service.ts";
+import {
+  officeKind, isLegacyOffice, extractOffice, applyOfficeEdits, OFFICE_MAX_BYTES,
+  type OfficeEdit,
+} from "./office.ts";
 
 const { db, store } = service.load();
 const sql = new SQL({ url: db.url, max: 1, idleTimeout: 10, prepare: false });
@@ -904,6 +908,18 @@ ${THEME_HEAD}
   #editor .ed-bar { display: flex; align-items: center; gap: 8px; padding: 14px 16px; }
   #editor .ed-name { font-weight: 700; font-size: 16px; margin-right: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #ed-text { flex: 1; margin: 0 16px 16px; padding: 14px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); color: var(--text); font-size: 15px; line-height: 1.6; resize: none; outline: none; }
+  #office-editor { position: fixed; inset: 0; z-index: 91; background: var(--bg); display: none; flex-direction: column; }
+  #office-editor.open { display: flex; }
+  #office-editor .ed-bar { display: flex; align-items: center; gap: 8px; padding: 14px 16px; }
+  #office-editor .ed-name { font-weight: 700; font-size: 16px; margin-right: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #off-body { flex: 1; overflow-y: auto; padding: 0 16px calc(20px + env(safe-area-inset-bottom)); max-width: 820px; width: 100%; margin: 0 auto; box-sizing: border-box; }
+  .off-hint { font-size: 13px; color: var(--faint); line-height: 1.7; margin: 0 0 14px; }
+  .off-group { font-size: 15px; font-weight: 700; color: var(--text-strong); margin: 20px 0 10px; }
+  .off-seg { margin-bottom: 10px; }
+  .off-ref { font-size: 12px; color: var(--faint); margin-bottom: 4px; }
+  .off-input { width: 100%; box-sizing: border-box; padding: 11px 13px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); color: var(--text); font-size: 15px; line-height: 1.6; resize: vertical; outline: none; font-family: inherit; }
+  .off-input:focus { border-color: var(--accent-text); }
+  .off-state { text-align: center; color: var(--faint); padding: 48px 20px; line-height: 1.9; font-size: 15px; }
   #act-sheet {
     position: fixed; left: 50%; transform: translate(-50%, 24px); z-index: 65;
     bottom: calc(16px + env(safe-area-inset-bottom));
@@ -1600,6 +1616,12 @@ ${THEME_HEAD}
     <button type="button" class="mini" id="ed-save">💾 保存</button></div>
   <textarea id="ed-text" placeholder="在这里写…"></textarea>
 </div>
+<div id="office-editor">
+  <div class="ed-bar"><span class="ed-name" id="off-name"></span>
+    <button type="button" class="mini" id="off-close">关闭</button>
+    <button type="button" class="mini" id="off-save">💾 保存</button></div>
+  <div id="off-body"></div>
+</div>
 <div id="toast"></div>
 <div id="viewer">
   <div class="v-bar">
@@ -1969,7 +1991,7 @@ function tileHtml(f) {
     '<button type="button" class="dots" data-menu="' + f.id + '" title="操作">···</button></div></div>';
 }
 function rowHtml(f) {
-  var openable = (kind(f) === 'audio' || kind(f) === 'pdf' || /\.(txt|md)$/i.test(f.name));
+  var openable = (kind(f) === 'audio' || kind(f) === 'pdf' || /\.(txt|md|csv|docx|pptx|xlsx)$/i.test(f.name));
   return '<div class="row' + selCls(f) + '" data-file="' + f.id + '"><span class="sel-check">✓</span>' +
     '<div class="ico"' + (openable ? ' data-open="' + f.id + '" style="cursor:pointer"' : '') + '>' + icon(f) + '</div>' +
     '<div class="meta"' + (openable ? ' data-open="' + f.id + '" style="cursor:pointer"' : '') + '><div class="name" title="' + esc(f.name) + '">' + esc(f.name) + '</div>' +
@@ -2145,7 +2167,9 @@ function openActionSheet(f) {
     item('download', '⬇️', '下载');
     item('rename', '✏️', '重命名');
     item('tags', '🏷️', '打标签' + ((f.tags && f.tags.length) ? '（' + f.tags.join(' / ') + '）' : ''));
-    if (/\.(txt|md)$/i.test(f.name)) item('edit', '📝', '编辑文本');
+    if (/\.(txt|md|csv)$/i.test(f.name)) item('edit', '📝', '编辑文本');
+    if (/\.(docx|pptx|xlsx)$/i.test(f.name)) item('office', '✏️', '编辑 Office');
+    else if (/\.(doc|ppt|xls)$/i.test(f.name)) item('office-legacy', '✏️', '编辑 Office（老格式）');
     item('copy', '📄', '复制到…');
     item('zip', '🗜️', '压缩为 ZIP');
     if (/\.zip$/i.test(f.name)) item('unzip', '📂', '解压到文件夹');
@@ -2196,6 +2220,8 @@ document.getElementById('act-body').addEventListener('click', function (e) {
   else if (act === 'copy') openPosSheet('copy', null, f);
   else if (act === 'locate') locateFile(f);
   else if (act === 'edit') openEditor(f);
+  else if (act === 'office') openOfficeEditor(f);
+  else if (act === 'office-legacy') toast('doc/ppt/xls 是老格式，不能直接在线改。用 WPS/Office 打开后另存为 docx/pptx/xlsx 再上传，就能在这里改了', 6000);
   else if (act === 'zip') zipFilesFlow([f]);
   else if (act === 'unzip') unzipFlow(f);
   else if (act === 'unzip-unsupported') toast('只支持解压 ZIP，rar/7z/tar 等暂不支持');
@@ -2244,6 +2270,79 @@ document.getElementById('ed-save').addEventListener('click', async function () {
     renderAll();
     toast('💾 已保存');
   } catch (e) { toast(e.message); }
+});
+// ---------- Office 在线编辑（docx/pptx/xlsx，改文字/单元格，保存回原文件） ----------
+var offFile = null, offHash = '', offSegs = [], offSaving = false;
+function offDirty() {
+  return offSegs.some(function (s) { return s.el.value !== s.orig; });
+}
+async function openOfficeEditor(f) {
+  offFile = f; offHash = ''; offSegs = [];
+  document.getElementById('off-name').textContent = '✏️ ' + f.name;
+  var body = document.getElementById('off-body');
+  body.innerHTML = '<div class="off-state">正在打开…</div>';
+  document.getElementById('office-editor').classList.add('open');
+  try {
+    var r = await fetch('/office/' + f.id);
+    var j = await r.json().catch(function () { return {}; });
+    if (!r.ok) throw new Error(j.error || '打开失败');
+    if (offFile !== f) return; // 已关掉/换了文件
+    offHash = j.hash;
+    var hint = j.kind === 'xlsx'
+      ? '改单元格文字和数字，保存回原文件。公式单元格不在这里改；日期在表格里是数字序号，改之前留意。'
+      : '按段落改文字，保存回原文件，版式和图片保持不变。段内局部加粗/变色在改过的段落里会统一。';
+    var html = '<p class="off-hint">' + hint + '</p>';
+    (j.groups || []).forEach(function (g) {
+      html += '<div class="off-group">' + esc(g.label) + '</div>';
+      (g.segments || []).forEach(function (s, i) {
+        var ref = s.ref || ('第 ' + (i + 1) + ' 段');
+        html += '<div class="off-seg"><div class="off-ref">' + esc(ref) +
+          (s.kind === 'number' ? ' · 数字' : '') + '</div>' +
+          '<textarea class="off-input" rows="1"></textarea></div>';
+      });
+    });
+    body.innerHTML = html;
+    var els = body.querySelectorAll('.off-input');
+    var flat = [];
+    (j.groups || []).forEach(function (g) { (g.segments || []).forEach(function (s) { flat.push(s); }); });
+    offSegs = flat.map(function (s, i) {
+      var el = els[i];
+      el.value = s.text;
+      el.rows = Math.min(6, Math.max(1, Math.ceil(s.text.length / 34) + s.text.split(String.fromCharCode(10)).length - 1));
+      return { part: s.part, index: s.index, kind: s.kind, orig: s.text, el: el };
+    });
+    body.scrollTop = 0;
+  } catch (e) {
+    body.innerHTML = '<div class="off-state">' + esc(e.message || '打开失败') +
+      '<br><button type="button" class="mini" id="off-retry">重试</button></div>';
+    var rb = document.getElementById('off-retry');
+    if (rb) rb.addEventListener('click', function () { openOfficeEditor(f); });
+  }
+}
+function closeOfficeEditor() {
+  if (offDirty() && !confirm('有没保存的修改，关掉就丢了。确定关闭？')) return;
+  document.getElementById('office-editor').classList.remove('open');
+  offFile = null; offSegs = []; offHash = '';
+}
+document.getElementById('off-close').addEventListener('click', closeOfficeEditor);
+document.getElementById('off-save').addEventListener('click', async function () {
+  if (!offFile || offSaving) return;
+  var edits = offSegs.filter(function (s) { return s.el.value !== s.orig; })
+    .map(function (s) { return { part: s.part, index: s.index, text: s.el.value }; });
+  if (!edits.length) { toast('没有改动'); return; }
+  offSaving = true;
+  var btn = document.getElementById('off-save');
+  btn.textContent = '保存中…';
+  try {
+    var j = await folderApi('/office/save', { fileId: offFile.id, baseHash: offHash, edits: edits });
+    offHash = j.hash;
+    offFile.size = j.size;
+    offSegs.forEach(function (s) { s.orig = s.el.value; });
+    renderAll();
+    toast('💾 已保存回原文件');
+  } catch (e) { toast(e.message, 6000); }
+  offSaving = false;
+  btn.textContent = '💾 保存';
 });
 // ZIP 名称校验：空名/只有 .zip/非法字符都不放行（不再静默用默认名）
 function validateZipName(name) {
@@ -2651,7 +2750,8 @@ document.addEventListener('click', function (e) {
   var open = e.target.closest('[data-open]');
   if (open) {
     var of = fileById(open.dataset.open);
-    if (of && /\.(txt|md)$/i.test(of.name) && !of.deleted) { openEditor(of); return; }
+    if (of && /\.(txt|md|csv)$/i.test(of.name) && !of.deleted) { openEditor(of); return; }
+    if (of && /\.(docx|pptx|xlsx)$/i.test(of.name) && !of.deleted) { openOfficeEditor(of); return; }
     openViewer(open.dataset.open); return;
   }
   var del = e.target.closest('[data-del]');
@@ -4965,6 +5065,65 @@ async function handleTextSave(req: Request): Promise<Response> {
   }
 }
 
+// ---------- Office 在线编辑（docx/pptx/xlsx，见 office.ts 的方案说明） ----------
+// 全部接口都在登录后（路由层统一拦截），无分享链接；文件不经过第三方服务。
+function officeHash(bytes: Uint8Array): string {
+  return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+}
+async function officeRowOrError(
+  req: Request, id: string,
+): Promise<{ row: FileRow; kind: NonNullable<ReturnType<typeof officeKind>> } | { res: Response }> {
+  const row = await getFileRow(id.trim());
+  if (!row) return { res: Response.json({ error: "文件不存在" }, { status: 404 }) };
+  if (await fileLockedFor(req, row.id))
+    return { res: Response.json({ error: "这个文件在上锁文件夹里，先解锁再操作" }, { status: 403 }) };
+  if (isLegacyOffice(row.name))
+    return { res: Response.json({ error: "doc/ppt/xls 是老格式，不能直接在线改。用 WPS/Office 打开后另存为 docx/pptx/xlsx 再上传，就能在这里改了" }, { status: 400 }) };
+  const kind = officeKind(row.name);
+  if (!kind) return { res: Response.json({ error: "不是可在线编辑的 Office 文件（只支持 docx/pptx/xlsx）" }, { status: 400 }) };
+  if (parseParts(row.parts))
+    return { res: Response.json({ error: "分片大文件不能在线编辑" }, { status: 400 }) };
+  if (Number(row.size) > OFFICE_MAX_BYTES)
+    return { res: Response.json({ error: "文件超过 50MB，不能在线编辑，请下载后修改" }, { status: 400 }) };
+  return { row, kind };
+}
+async function handleOfficeGet(req: Request, id: string): Promise<Response> {
+  const got = await officeRowOrError(req, id);
+  if ("res" in got) return got.res;
+  try {
+    const bytes = await readFileBytes(got.row);
+    const groups = extractOffice(got.kind, bytes);
+    return Response.json({ ok: true, name: got.row.name, kind: got.kind, hash: officeHash(bytes), groups });
+  } catch (e) {
+    return Response.json({ error: e instanceof Error ? e.message : "打开失败" }, { status: 400 });
+  }
+}
+async function handleOfficeSave(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as {
+    fileId?: string; baseHash?: string; edits?: OfficeEdit[];
+  };
+  const got = await officeRowOrError(req, body.fileId ?? "");
+  if ("res" in got) return got.res;
+  const edits = Array.isArray(body.edits) ? body.edits : [];
+  if (!edits.length) return Response.json({ error: "没有要保存的修改" }, { status: 400 });
+  try {
+    const bytes = await readFileBytes(got.row);
+    // 打开后文件被别处改过就拒绝覆盖，避免把新内容冲掉
+    if (!body.baseHash || officeHash(bytes) !== body.baseHash)
+      return Response.json({ error: "文件在打开后被改过，为避免覆盖新内容，这次没保存。关掉重新打开再改" }, { status: 409 });
+    const rebuilt = applyOfficeEdits(got.kind, bytes, edits.map((e) => ({
+      part: String(e?.part ?? ""), index: Number(e?.index), text: String(e?.text ?? ""),
+    })));
+    if (rebuilt.length > OFFICE_MAX_BYTES)
+      return Response.json({ error: "保存后文件超过 50MB 上限，未保存" }, { status: 400 });
+    await putObject(got.row.id, rebuilt, got.row.mime);
+    await sql`UPDATE file_meta SET size = ${rebuilt.length} WHERE id = ${got.row.id}`;
+    return Response.json({ ok: true, size: rebuilt.length, hash: officeHash(rebuilt) });
+  } catch (e) {
+    return Response.json({ error: "保存失败：" + (e instanceof Error ? e.message : "稍后再试") }, { status: 400 });
+  }
+}
+
 // ZIP 手写实现（store + deflate），不加依赖
 const CRC_TABLE = (() => {
   const t = new Uint32Array(256);
@@ -5972,6 +6131,8 @@ Bun.serve({
       if (req.method === "POST" && path === "/text/create") return await handleTextCreate(req);
       if (req.method === "GET" && path.startsWith("/text/")) return await handleTextGet(req, path.slice(6));
       if (req.method === "POST" && path === "/text/save") return await handleTextSave(req);
+      if (req.method === "GET" && path.startsWith("/office/")) return await handleOfficeGet(req, path.slice(8));
+      if (req.method === "POST" && path === "/office/save") return await handleOfficeSave(req);
       if (req.method === "POST" && path === "/zip/create") return await handleZipCreate(req);
       if (req.method === "POST" && path === "/zip/preview") return await handleZipPreview(req);
       if (req.method === "POST" && path === "/zip/extract") return await handleZipExtract(req);
