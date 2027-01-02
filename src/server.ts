@@ -1294,6 +1294,61 @@ ${THEME_HEAD}
     flex: 1; border: 0; border-radius: 999px; padding: 12px; font-size: 15px; font-weight: 600;
     color: #fff; background: var(--grad-btn); cursor: pointer; box-shadow: 0 8px 20px var(--shadow-accent);
   }
+
+  /* 通用底部抽屉（文件夹密码 / 失败汇总 / ZIP 预览与进度） */
+  #gen-mask { position:fixed; inset:0; background:rgba(8,14,26,.5); z-index:74; opacity:0; pointer-events:none; transition:opacity .22s; }
+  #gen-mask.open { opacity:1; pointer-events:auto; }
+  #gen-sheet { position:fixed; left:50%; transform:translate(-50%,24px); z-index:75;
+    bottom:calc(16px + env(safe-area-inset-bottom)); width:min(480px,calc(100vw - 28px));
+    max-height:84vh; display:flex; flex-direction:column; background:var(--card); border-radius:24px;
+    padding:12px 18px 16px; box-shadow:0 24px 60px rgba(8,14,26,.4);
+    opacity:0; pointer-events:none; transition:all .24s cubic-bezier(.2,.9,.3,1.05); }
+  #gen-sheet.open { opacity:1; pointer-events:auto; transform:translate(-50%,0); }
+  #gen-sheet .grab { width:44px; height:5px; border-radius:99px; background:var(--border); margin:2px auto 10px; flex-shrink:0; }
+  .gen-head { display:flex; align-items:center; gap:10px; }
+  .gen-head span { font-size:17px; font-weight:700; color:var(--text-strong); flex:1; min-width:0; word-break:break-all; }
+  #gen-x { border:0; background:var(--mini-bg); color:var(--text-soft); width:34px; height:34px; border-radius:50%; font-size:15px; cursor:pointer; flex-shrink:0; }
+  #gen-sub { color:var(--faint); font-size:12.5px; line-height:1.7; padding:6px 0 4px; }
+  #gen-body { overflow-y:auto; padding:6px 0 2px; }
+  #gen-err { display:none; color:#dc2626; background:#fef2f2; border:1px solid #fecaca; border-radius:12px;
+    padding:10px 12px; font-size:13px; line-height:1.6; margin-top:10px; }
+  #gen-err.show { display:block; }
+  #gen-acts { display:flex; gap:10px; padding-top:14px; flex-shrink:0; }
+  #gen-acts button { flex:1; border:1px solid var(--border-soft); background:var(--mini-bg); color:var(--text-soft);
+    border-radius:999px; padding:12px; font-size:15px; cursor:pointer; }
+  #gen-acts button.primary { border:0; color:#fff; background:var(--grad-btn); font-weight:600; box-shadow:0 8px 20px var(--shadow-accent); }
+  #gen-acts button.danger { color:#dc2626; }
+  #gen-acts button:disabled { opacity:.55; cursor:default; }
+  .gen-field { margin-bottom:12px; }
+  .gen-field label { display:block; font-size:13px; color:var(--muted); margin-bottom:6px; }
+  .gen-field input { width:100%; box-sizing:border-box; border:1.5px solid var(--border); border-radius:12px;
+    padding:12px 14px; font-size:16px; outline:none; background:var(--input-bg); color:var(--text); }
+  .gen-field input:focus { border-color:var(--accent-border); background:var(--card); box-shadow:0 0 0 4px var(--focus-ring); }
+  .gen-note { color:var(--faint); font-size:12.5px; line-height:1.75; }
+  .gen-list { max-height:38vh; overflow-y:auto; border:1px solid var(--border-soft); border-radius:14px; padding:4px 12px; }
+  .gen-row { display:flex; justify-content:space-between; gap:12px; padding:8px 0; border-bottom:1px solid var(--border-soft); font-size:13.5px; }
+  .gen-row:last-child { border-bottom:0; }
+  .gen-row .gn { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .gen-row .gs { flex-shrink:0; color:var(--faint); }
+  .gen-row .ge { display:block; color:#dc2626; font-size:12px; margin-top:2px; white-space:normal; }
+  .prog-track { height:10px; border-radius:99px; background:var(--mini-bg); overflow:hidden; margin:14px 0 10px; }
+  .prog-fill { height:100%; width:38%; border-radius:99px; background:var(--grad-btn); animation:prog-slide 1.15s ease-in-out infinite alternate; }
+  @keyframes prog-slide { from { margin-left:0; } to { margin-left:62%; } }
+  .prog-text { font-size:13.5px; color:var(--muted); line-height:1.8; text-align:center; }
+  /* 列表五态：加载中 / 空 / 无结果 / 出错 / 有内容 */
+  .list-state { text-align:center; color:var(--faint2); padding:44px 18px; font-size:14px; line-height:1.8; }
+  .list-state .big { font-size:42px; line-height:1.3; }
+  .list-state .st-title { font-weight:600; color:var(--text-soft); font-size:15px; }
+  .list-state .st-sub { font-size:13px; margin-top:2px; }
+  .list-state .tool-btn { margin-top:14px; }
+  .skel { padding:6px 0 14px; }
+  .skel-row { height:64px; border-radius:16px; margin-bottom:10px;
+    background:linear-gradient(100deg,var(--mini-bg) 40%,var(--card-soft) 50%,var(--mini-bg) 60%);
+    background-size:220% 100%; animation:skel-move 1.25s ease-in-out infinite; }
+  @keyframes skel-move { from { background-position:120% 0; } to { background-position:-120% 0; } }
+  .spin { display:inline-block; width:26px; height:26px; border-radius:50%; border:3px solid var(--border);
+    border-top-color:var(--accent); animation:spin-rot .8s linear infinite; }
+  @keyframes spin-rot { to { transform:rotate(360deg); } }
 </style>
 </head>
 <body>
@@ -1328,6 +1383,7 @@ ${THEME_HEAD}
       <button type="button" data-cat="video"><span class="qi">🎬</span>视频<small id="cat-video-n">-</small></button>
       <button type="button" data-cat="audio"><span class="qi">🎵</span>音乐<small id="cat-audio-n">-</small></button>
       <button type="button" data-cat="doc"><span class="qi">📄</span>文档<small id="cat-doc-n">-</small></button>
+      <button type="button" data-cat="other"><span class="qi">📦</span>其他<small id="cat-other-n">-</small></button>
     </div>
     <div class="fold-sec" data-fold="home-tags" data-fold-default="open">
       <div class="sec-title">🏷️ 标签<span class="fold-chev">▾</span></div>
@@ -1335,7 +1391,7 @@ ${THEME_HEAD}
     </div>
     <div class="fold-sec" data-fold="home-fav" data-fold-default="open">
       <div class="sec-title">⭐ 收藏<span class="fold-chev">▾</span><span class="more" data-goto-fav>查看全部 ›</span></div>
-      <div id="home-fav"></div>
+      <div id="home-fav"><div class="list-state" data-state="loading"><div class="spin"></div><div class="st-title">正在加载…</div></div><div class="skel"><div class="skel-row"></div><div class="skel-row"></div><div class="skel-row"></div></div></div>
     </div>
   </section>
 
@@ -1358,17 +1414,17 @@ ${THEME_HEAD}
     <div class="toolbar searchbar"><input id="search" type="search" placeholder="🔍 搜索文件名 / 标签（跨文件夹）…"></div>
     <div id="folders-sec">
       <div class="sec-title" style="margin-top:4px">📁 文件夹<span class="more" id="folder-new">＋ 新建文件夹</span></div>
-      <div id="folders"></div>
+      <div id="folders"><div class="list-state" data-state="loading"><div class="spin"></div><div class="st-title">正在加载…</div></div><div class="skel"><div class="skel-row"></div><div class="skel-row"></div><div class="skel-row"></div></div></div>
     </div>
     <div id="drop" style="display:none"></div>
     <div class="sortbar" id="sortbar" style="display:none"></div>
-    <div id="list"></div>
+    <div id="list"><div class="list-state" data-state="loading"><div class="spin"></div><div class="st-title">正在加载…</div></div><div class="skel"><div class="skel-row"></div><div class="skel-row"></div><div class="skel-row"></div></div></div>
   </section>
 
   <!-- 媒体 -->
   <section class="view" id="view-media">
     <div class="page-title">媒体</div>
-    <div id="media-list"></div>
+    <div id="media-list"><div class="list-state" data-state="loading"><div class="spin"></div><div class="st-title">正在加载…</div></div><div class="skel"><div class="skel-row"></div><div class="skel-row"></div><div class="skel-row"></div></div></div>
   </section>
 
   <!-- 菜单 -->
@@ -1460,7 +1516,7 @@ ${THEME_HEAD}
         <button type="button" class="tool-btn" id="ct-cancel">取消</button>
       </div>
     </div>
-    <div id="ct-list"><div class="info-card">正在加载…</div></div>
+    <div id="ct-list"><div class="list-state" data-state="loading"><div class="spin"></div><div class="st-title">正在加载…</div></div><div class="skel"><div class="skel-row"></div><div class="skel-row"></div><div class="skel-row"></div></div></div>
   </section>
 
   <!-- 密码保管器 -->
@@ -1473,7 +1529,7 @@ ${THEME_HEAD}
   <section class="view" id="view-cat">
     <div class="page-title"><button type="button" class="back-btn" data-goto="home">‹</button><span id="cat-title">分类</span></div>
     <div class="sortbar" id="sortbar-cat"></div>
-    <div id="cat-list"></div>
+    <div id="cat-list"><div class="list-state" data-state="loading"><div class="spin"></div><div class="st-title">正在加载…</div></div><div class="skel"><div class="skel-row"></div><div class="skel-row"></div><div class="skel-row"></div></div></div>
   </section>
 
   <!-- 文件去重 -->
@@ -1491,7 +1547,7 @@ ${THEME_HEAD}
   <section class="view" id="view-trash">
     <div class="page-title"><button type="button" class="back-btn" data-goto="menu">‹</button>回收站</div>
     <div class="trash-note" id="trash-note">删除的文件先放这里，可以恢复；彻底删除后就找不回来了。回收站里的文件仍占存储空间。</div>
-    <div id="trash-list"></div>
+    <div id="trash-list"><div class="list-state" data-state="loading"><div class="spin"></div><div class="st-title">正在加载…</div></div><div class="skel"><div class="skel-row"></div><div class="skel-row"></div><div class="skel-row"></div></div></div>
   </section>
 
   <footer>私人云盘 · 只有登录后才能查看，没有分享链接<br>免费档每月下载流量约 10GB，超了当月暂停、下月恢复</footer>
@@ -1524,6 +1580,11 @@ ${THEME_HEAD}
     <button type="button" class="ghost" id="pos-new">＋ 新建文件夹</button>
     <button type="button" id="pos-ok">上传</button>
   </div>
+</div>
+<div id="gen-mask"></div>
+<div id="gen-sheet" role="dialog" aria-modal="true"><div class="grab"></div>
+  <div class="gen-head"><span id="gen-title"></span><button type="button" id="gen-x" aria-label="关闭">✕</button></div>
+  <div id="gen-sub"></div><div id="gen-body"></div><div id="gen-err"></div><div id="gen-acts"></div>
 </div>
 <div id="act-mask"></div>
 <div id="act-sheet"><div class="grab"></div><div id="act-body"></div></div>
@@ -1652,13 +1713,151 @@ function esc(s) {
   return s.replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; });
 }
 var toastTimer;
-function toast(text) {
+function toast(text, ms) {
   var el = document.getElementById('toast');
   el.textContent = text;
   el.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(function () { el.classList.remove('show'); }, 2600);
+  toastTimer = setTimeout(function () { el.classList.remove('show'); }, ms || 2600);
 }
+
+// ---------- 列表五态：加载中 / 空 / 无结果 / 出错（可重试）/ 有内容 ----------
+function loadingHtml(label) {
+  return '<div class="list-state" data-state="loading"><div class="spin"></div>' +
+    '<div class="st-title">' + esc(label || '正在加载…') + '</div></div>' +
+    '<div class="skel"><div class="skel-row"></div><div class="skel-row"></div><div class="skel-row"></div></div>';
+}
+function stateHtml(state, icon, title, sub, retry) {
+  return '<div class="list-state" data-state="' + state + '"><div class="big">' + icon + '</div>' +
+    '<div class="st-title">' + esc(title) + '</div>' +
+    (sub ? '<div class="st-sub">' + esc(sub) + '</div>' : '') +
+    (retry ? '<button type="button" class="tool-btn primary" data-retry="' + retry + '">重新加载</button>' : '') +
+    '</div>';
+}
+function errorStateHtml(msg, retry) {
+  return stateHtml('error', '⚠️', '加载失败', msg || '网络或服务器出错，稍后再试', retry || 'render');
+}
+document.addEventListener('click', function (e) {
+  var r = e.target.closest('[data-retry]');
+  if (!r) return;
+  var k = r.dataset.retry;
+  if (k === 'contacts') { ctLoaded = false; loadContacts(); }
+  else if (k === 'dedupe') scanDedupe();
+  else renderAll();
+});
+
+// ---------- 通用底部抽屉（密码输入 / 失败汇总 / ZIP 预览与进度）----------
+// showGen({title, sub, body, acts:[{id,label,primary,danger}], locked, onAction})
+// onAction(id) 返回 false = 不关抽屉（校验失败/进入下一步）；返回其他值 = 以该值关闭；
+// 不写 onAction 时点按钮以按钮 id 关闭。点遮罩/✕/Esc 关闭为 null（locked 时不关）。
+var genState = null;
+function setGenErr(msg) {
+  var el = document.getElementById('gen-err');
+  el.textContent = msg || '';
+  el.classList.toggle('show', !!msg);
+}
+function setGenActs(acts) {
+  document.getElementById('gen-acts').innerHTML = (acts || []).map(function (a) {
+    return '<button type="button" data-gen-act="' + a.id + '"' +
+      (a.primary ? ' class="primary"' : a.danger ? ' class="danger"' : '') +
+      (a.disabled ? ' disabled' : '') + '>' + esc(a.label) + '</button>';
+  }).join('');
+}
+function setGenBody(html) { document.getElementById('gen-body').innerHTML = html; }
+function closeGen(val) {
+  if (!genState) return;
+  var st = genState; genState = null;
+  document.getElementById('gen-mask').classList.remove('open');
+  document.getElementById('gen-sheet').classList.remove('open');
+  setGenErr('');
+  st.resolve(val === undefined ? null : val);
+}
+function showGen(o) {
+  if (genState) closeGen(null);
+  document.getElementById('gen-title').textContent = o.title || '';
+  document.getElementById('gen-sub').textContent = o.sub || '';
+  setGenBody(o.body || '');
+  setGenErr('');
+  setGenActs(o.acts || [{ id: 'ok', label: '知道了', primary: true }]);
+  document.getElementById('gen-mask').classList.add('open');
+  document.getElementById('gen-sheet').classList.add('open');
+  return new Promise(function (resolve) {
+    genState = { resolve: resolve, onAction: o.onAction || null, locked: !!o.locked, busy: false };
+    var first = document.querySelector('#gen-body input');
+    if (first) setTimeout(function () { try { first.focus(); } catch (e) {} }, 260);
+  });
+}
+document.getElementById('gen-mask').addEventListener('click', function () {
+  if (genState && !genState.locked && !genState.busy) closeGen(null);
+});
+document.getElementById('gen-x').addEventListener('click', function () {
+  if (genState && !genState.locked && !genState.busy) closeGen(null);
+});
+document.addEventListener('keydown', function (e) {
+  if (e.key === 'Escape' && genState && !genState.locked && !genState.busy) closeGen(null);
+  if (e.key === 'Enter' && genState && !genState.busy && e.target.closest && e.target.closest('#gen-body input')) {
+    var primary = document.querySelector('#gen-acts button.primary:not(:disabled)');
+    if (primary) primary.click();
+  }
+});
+document.getElementById('gen-acts').addEventListener('click', async function (e) {
+  var btn = e.target.closest('[data-gen-act]');
+  if (!btn || !genState || genState.busy) return;
+  var id = btn.dataset.genAct;
+  if (!genState.onAction) { closeGen(id); return; }
+  genState.busy = true;
+  var btns = document.querySelectorAll('#gen-acts button');
+  btns.forEach(function (b) { b.disabled = true; });
+  try {
+    var val = await genState.onAction(id);
+    if (!genState) return; // onAction 里已 closeGen
+    genState.busy = false;
+    if (val === false) {
+      document.querySelectorAll('#gen-acts button').forEach(function (b) { b.disabled = false; });
+      return;
+    }
+    closeGen(val === undefined ? id : val);
+  } catch (err) {
+    if (!genState) return;
+    genState.busy = false;
+    document.querySelectorAll('#gen-acts button').forEach(function (b) { b.disabled = false; });
+    setGenErr(err && err.message ? err.message : '操作失败，稍后再试');
+  }
+});
+function pwField(id, label, autocomplete) {
+  return '<div class="gen-field"><label for="' + id + '">' + esc(label) + '</label>' +
+    '<input id="' + id + '" type="password" autocomplete="' + (autocomplete || 'current-password') + '"></div>';
+}
+function pwToggleHtml() {
+  return '<button type="button" class="mini-btn" id="gen-pw-toggle">👁 显示密码</button>';
+}
+function wirePwToggle() {
+  var t = document.getElementById('gen-pw-toggle');
+  if (!t) return;
+  t.addEventListener('click', function () {
+    var inputs = document.querySelectorAll('#gen-body input[type="password"], #gen-body input[data-pw]');
+    var show = inputs.length && inputs[0].type === 'password';
+    inputs.forEach(function (i) { i.type = show ? 'text' : 'password'; i.setAttribute('data-pw', '1'); });
+    t.textContent = show ? '🙈 隐藏密码' : '👁 显示密码';
+  });
+}
+function genVal(id) { var el = document.getElementById(id); return el ? el.value : ''; }
+// 长任务进度（服务器一次请求完成，没有真实百分比：走马灯 + 已用时，不假报进度）
+function progressHtml(stage) {
+  return '<div class="prog-track"><div class="prog-fill"></div></div>' +
+    '<div class="prog-text"><span id="gen-prog-stage">' + esc(stage) + '</span><br>' +
+    '已用时 <span id="gen-prog-sec">0</span> 秒 · 文件越大越久，请勿关页面</div>';
+}
+function startProgTimer() {
+  var t0 = Date.now();
+  var timer = setInterval(function () {
+    var el = document.getElementById('gen-prog-sec');
+    if (!el) { clearInterval(timer); return; }
+    el.textContent = Math.floor((Date.now() - t0) / 1000);
+  }, 500);
+  return timer;
+}
+function isAbortErr(e) { return e && (e.name === 'AbortError' || /abort/i.test(e.message || '')); }
 
 function activeFiles() { return FILES.filter(function (f) { return !f.deleted; }); }
 function trashFiles() { return FILES.filter(function (f) { return f.deleted; }); }
@@ -1798,8 +1997,9 @@ function render() {
     return f.folder === currentFolder;
   });
   if (!list.length) {
-    box.innerHTML = '<div class="empty"><div class="big">' + (keyword ? '🔍' : '📂') + '</div>' +
-      (keyword ? '没有搜到「' + esc(keyword) + '」，换个关键词试试' : '这个文件夹还是空的，点右下角 + 上传，或把文件剪切/复制过来') + '</div>';
+    box.innerHTML = keyword
+      ? stateHtml('no-result', '🔍', '没有搜到「' + keyword + '」', '换个关键词试试，或清空搜索看全部文件')
+      : stateHtml('empty', '📂', '这个文件夹还是空的', '点右下角 + 上传，或把文件剪切/复制过来');
     return;
   }
   var html = keyword
@@ -2045,49 +2245,150 @@ document.getElementById('ed-save').addEventListener('click', async function () {
     toast('💾 已保存');
   } catch (e) { toast(e.message); }
 });
+// ZIP 名称校验：空名/只有 .zip/非法字符都不放行（不再静默用默认名）
+function validateZipName(name) {
+  var n = String(name || '').trim();
+  if (!n) return { error: '压缩包名称不能为空' };
+  if (n.length > 200) return { error: '名称太长（最多 200 字）' };
+  if (/[\\\/:*?"<>|]/.test(n) || /[\\u0000-\\u001f]/.test(n)) return { error: '名称不能包含 \\ / : * ? " < > | 这些字符' };
+  var stem = n.replace(/\\.zip$/i, '').trim();
+  if (!stem) return { error: '压缩包名称不能为空（不能只有 .zip）' };
+  if (/^\\.+$/.test(stem)) return { error: '压缩包名称不能只有点' };
+  return { name: stem + '.zip' };
+}
+// ZIP 长任务抽屉：进度（走马灯+已用时）+ 取消（AbortController）
+// run(signal) 返回结果；取消时抛 AbortError。注意：取消只是断开请求，
+// 服务器若已写完文件，刷新后能看到成品——文案里如实说明，不假装已回滚。
+async function zipJobDrawer(title, stage, run) {
+  var ctrl = ('AbortController' in window) ? new AbortController() : null;
+  var timer = null, settled = false;
+  var genPromise = showGen({
+    title: title, sub: '', locked: true,
+    body: progressHtml(stage),
+    acts: [{ id: 'cancel', label: '取消', danger: true }],
+    onAction: function (id) {
+      if (id === 'cancel' && ctrl && !settled) ctrl.abort();
+      return false; // 等 run 结束再关
+    },
+  });
+  timer = startProgTimer();
+  try {
+    var result = await run(ctrl ? ctrl.signal : undefined);
+    settled = true;
+    if (timer) clearInterval(timer);
+    closeGen('done');
+    await genPromise;
+    return { ok: true, result: result };
+  } catch (e) {
+    settled = true;
+    if (timer) clearInterval(timer);
+    closeGen('error');
+    await genPromise;
+    return { ok: false, cancelled: isAbortErr(e), error: e };
+  }
+}
+async function zipCreateFlow(opts) {
+  // opts: {defName, sub, payload(name)} 先在抽屉里填名校验，再进进度/取消
+  var namePromise = showGen({
+    title: '🗜️ 压缩为 ZIP', sub: opts.sub,
+    body: '<div class="gen-field"><label for="zip-name">压缩包名称</label>' +
+      '<input id="zip-name" type="text" value="' + esc(opts.defName) + '"></div>' +
+      '<div class="gen-note">名称不能为空，不能只有 .zip，也不能含 \\ / : * ? " < > | 。</div>',
+    acts: [{ id: 'cancel', label: '取消' }, { id: 'ok', label: '开始压缩', primary: true }],
+    onAction: function (id) {
+      if (id === 'cancel') return null;
+      var v = validateZipName(genVal('zip-name'));
+      if (v.error) { setGenErr(v.error); return false; }
+      return v.name;
+    },
+  });
+  var zipName = await namePromise;
+  if (!zipName) return null;
+  var r = await zipJobDrawer('🗜️ 正在压缩', '服务器正在打包「' + zipName + '」…', function (signal) {
+    return folderApi('/zip/create', opts.payload(zipName), signal);
+  });
+  if (!r.ok) {
+    toast(r.cancelled ? '已取消压缩（如服务器已打包完成，刷新后能看到压缩包）' : (r.error.message || '压缩失败'), 5200);
+    return null;
+  }
+  return r.result;
+}
 async function zipFilesFlow(list) {
   var total = list.reduce(function (t, f) { return t + f.size; }, 0);
+  if (list.length > 500) { toast('文件太多（超过 500 个），不能压缩'); return; }
   if (total > 200 * 1024 * 1024) { toast('总大小超过 200MB 上限，不能压缩'); return; }
   var defName = list.length === 1 ? list[0].name.replace(/\.[^.]+$/, '') + '.zip' : '压缩包.zip';
-  var name = prompt('压缩为 ZIP，名称：', defName);
-  if (name === null) return;
-  toast('正在压缩，文件大时稍等…');
-  try {
-    var dest = currentFolder && currentFolder !== '__uncat__' ? currentFolder : '';
-    var j = await folderApi('/zip/create', {
-      fileIds: list.map(function (f) { return f.id; }), name: name.trim(), destFolder: dest,
-    });
-    FILES.unshift(j.file);
-    exitSelect();
-    renderAll();
-    toast('🗜️ 已压缩为「' + j.file.name + '」');
-  } catch (e) { toast(e.message); }
+  var dest = currentFolder && currentFolder !== '__uncat__' ? currentFolder : '';
+  var j = await zipCreateFlow({
+    defName: defName,
+    sub: '把 ' + list.length + ' 个文件（' + fmtSize(total) + '）打包成一个 ZIP',
+    payload: function (name) {
+      return { fileIds: list.map(function (f) { return f.id; }), name: name, destFolder: dest };
+    },
+  });
+  if (!j) return;
+  FILES.unshift(j.file);
+  exitSelect();
+  renderAll();
+  toast('🗜️ 已压缩为「' + j.file.name + '」');
 }
 async function zipFolderFlow(fo) {
   if (fo.locked && !fo.unlocked) { toast('这个文件夹已上锁，先解锁再压缩'); return; }
-  toast('正在压缩文件夹，文件大时稍等…');
-  try {
-    var j = await folderApi('/zip/create', { folderId: fo.id });
-    FILES.unshift(j.file);
-    renderAll();
-    toast('🗜️ 已压缩为「' + j.file.name + '」（在未分类里）');
-  } catch (e) { toast(e.message); }
+  var j = await zipCreateFlow({
+    defName: fo.name + '.zip',
+    sub: '把文件夹「' + fo.name + '」打包成一个 ZIP，压缩包放在未分类里',
+    payload: function (name) { return { folderId: fo.id, name: name }; },
+  });
+  if (!j) return;
+  FILES.unshift(j.file);
+  renderAll();
+  toast('🗜️ 已压缩为「' + j.file.name + '」（在未分类里）');
 }
 async function unzipFlow(f) {
-  if (!confirm('把「' + f.name + '」解压到新建文件夹？')) return;
-  toast('正在解压，文件大时稍等…');
-  try {
-    var j = await folderApi('/zip/extract', { fileId: f.id });
-    FOLDERS.push({ id: j.folder.id, name: j.folder.name, locked: false, unlocked: false, count: 0, size: 0 });
-    (j.files || []).forEach(function (nf) { FILES.push(nf); });
-    FILES.sort(function (a, b) { return b.created - a.created; });
-    currentFolder = j.folder.id;
-    keyword = '';
-    var si = document.getElementById('search'); if (si) si.value = '';
-    showView('drive');
-    renderAll();
-    toast('📂 已解压 ' + (j.files || []).length + ' 个文件到「' + j.folder.name + '」');
-  } catch (e) { toast(e.message); }
+  // 1) 解压预览：先看包里有什么、多大，再决定解不解
+  var pv = await zipJobDrawer('📂 解压预览', '正在读取「' + f.name + '」的目录…', function (signal) {
+    return folderApi('/zip/preview', { fileId: f.id }, signal);
+  });
+  if (!pv.ok) {
+    toast(pv.cancelled ? '已取消' : (pv.error.message || '读取压缩包失败'), 5200);
+    return;
+  }
+  var info = pv.result;
+  var entries = info.entries || [];
+  var notes = [];
+  if (info.flattened) notes.push('包里有 ' + info.flattened + ' 个文件带子目录，解压时会拍平到同一文件夹');
+  if (info.duplicates) notes.push('有 ' + info.duplicates + ' 个重名文件，解压时会自动改名加序号');
+  var go = await showGen({
+    title: '📂 解压预览 · ' + f.name,
+    sub: '共 ' + info.count + ' 个文件，解压后 ' + fmtSize(info.totalSize) +
+      '，将解压到新建文件夹「' + info.folderName + '」' + (notes.length ? '。' + notes.join('；') : ''),
+    body: '<div class="gen-list">' + entries.slice(0, 100).map(function (e) {
+      return '<div class="gen-row"><span class="gn" title="' + esc(e.path || e.name) + '">' + esc(e.name) +
+        '</span><span class="gs">' + fmtSize(e.size) + '</span></div>';
+    }).join('') + (entries.length > 100
+      ? '<div class="gen-row"><span class="gn">…还有 ' + (entries.length - 100) + ' 个文件</span></div>' : '') + '</div>',
+    acts: [{ id: 'cancel', label: '取消' }, { id: 'ok', label: '解压到新文件夹', primary: true }],
+  });
+  if (go !== 'ok') return;
+  // 2) 真解压：进度 + 取消
+  var r = await zipJobDrawer('📂 正在解压', '正在解压 ' + info.count + ' 个文件到「' + info.folderName + '」…', function (signal) {
+    return folderApi('/zip/extract', { fileId: f.id }, signal);
+  });
+  if (!r.ok) {
+    toast(r.cancelled ? '已取消解压（服务器收到取消会回滚；若已解压完成，刷新后能看到文件夹）'
+      : (r.error.message || '解压失败'), 5200);
+    return;
+  }
+  var j = r.result;
+  FOLDERS.push({ id: j.folder.id, name: j.folder.name, locked: false, unlocked: false, count: 0, size: 0 });
+  (j.files || []).forEach(function (nf) { FILES.push(nf); });
+  FILES.sort(function (a, b) { return b.created - a.created; });
+  currentFolder = j.folder.id;
+  keyword = '';
+  var si = document.getElementById('search'); if (si) si.value = '';
+  showView('drive');
+  renderAll();
+  toast('📂 已解压 ' + (j.files || []).length + ' 个文件到「' + j.folder.name + '」');
 }
 document.getElementById('sheet-newtext').addEventListener('click', function () { setSheet(false); newTextFlow(); });
 var fnt = document.getElementById('folder-newtext');
@@ -2529,7 +2830,7 @@ function renderFolders() {
       fmtSize(uncat.reduce(function (t, f) { return t + f.size; }, 0)) + ' · 没放进文件夹的</div></div>'
     : '';
   if (!FOLDERS.length && !uncat.length) {
-    box.innerHTML = '<div class="folder-empty">还没有文件夹，点右上「新建文件夹」把照片视频分门别类放；文件夹还能设置密码锁住。</div>';
+    box.innerHTML = stateHtml('empty', '📁', '还没有文件夹', '点右上「新建文件夹」把照片视频分门别类放；文件夹还能设置密码锁住');
     return;
   }
   box.innerHTML = '<div class="folder-grid">' + uncatCard + FOLDERS.map(function (fo) {
@@ -2542,10 +2843,10 @@ function renderFolders() {
       (fo.locked ? (fo.unlocked ? ' · 已解锁' : ' · 已上锁') : '') + '</div></div>';
   }).join('') + '</div>';
 }
-async function folderApi(path, body) {
+async function folderApi(path, body, signal) {
   var r = await fetch(path, {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body || {}),
+    body: JSON.stringify(body || {}), signal: signal || undefined,
   });
   var j = await r.json().catch(function () { return {}; });
   if (!r.ok) throw new Error(j.error || '操作失败，稍后再试');
@@ -2609,40 +2910,73 @@ async function deleteFolderFlow(fo) {
   } catch (e) { toast(e.message); }
 }
 async function folderPasswordFlow(fo) {
-  var oldPw = '';
-  if (fo.locked) {
-    oldPw = prompt('输入「' + fo.name + '」现在的密码', '');
-    if (oldPw === null) return;
-  }
-  var newPw = prompt(fo.locked
-    ? '输入新密码（至少 4 位）；留空 = 取消密码锁'
-    : '给「' + fo.name + '」设置密码（至少 4 位）。上锁后里面的文件不在主页/媒体/搜索里出现，打开要输密码。', '');
-  if (newPw === null) return;
-  if (newPw && newPw.length < 4) { toast('密码至少 4 位'); return; }
-  if (fo.locked && !newPw && !confirm('取消「' + fo.name + '」的密码锁？里面的文件将恢复在主页/媒体/搜索里可见。')) return;
-  try {
-    await folderApi('/folder/password', { id: fo.id, old: oldPw, new: newPw });
-    fo.locked = !!newPw;
-    fo.unlocked = !!newPw; // 刚设置/改完密码，本会话保持解锁
-    renderAll();
-    toast(newPw ? '🔒 已上锁，本次登录内保持解锁' : '密码锁已取消');
-  } catch (e) { toast(e.message); }
+  var confirmCancelLock = false;
+  var body =
+    (fo.locked ? pwField('fp-old', '现在的密码') : '') +
+    pwField('fp-new', fo.locked ? '新密码（至少 4 位，留空 = 取消密码锁）' : '设置密码（至少 4 位）', 'new-password') +
+    pwField('fp-new2', '再输入一次新密码', 'new-password') +
+    '<div style="margin-bottom:10px">' + pwToggleHtml() + '</div>' +
+    '<div class="gen-note">上锁后里面的文件不在主页/媒体/搜索里出现，打开要输密码。密码只在本次输入时使用，不会明文显示在系统弹窗里。</div>';
+  var genPromise = showGen({
+    title: (fo.locked ? '🔒 改/取消密码 · ' : '🔒 设置密码 · ') + fo.name,
+    sub: fo.locked ? '改密码或取消密码锁都要先验证现在的密码' : '给这个文件夹上锁',
+    body: body,
+    acts: [{ id: 'cancel', label: '取消' }, { id: 'ok', label: '保存', primary: true }],
+    onAction: async function (id) {
+      if (id === 'cancel') return null;
+      var oldPw = fo.locked ? genVal('fp-old') : '';
+      var newPw = genVal('fp-new');
+      var newPw2 = genVal('fp-new2');
+      if (fo.locked && !oldPw) { setGenErr('先输入现在的密码'); return false; }
+      if (!newPw && !fo.locked) { setGenErr('密码不能为空，至少 4 位'); return false; }
+      if (newPw && newPw.length < 4) { setGenErr('密码至少 4 位'); return false; }
+      if (newPw && newPw !== newPw2) { setGenErr('两次输入的新密码不一样，请核对'); return false; }
+      if (fo.locked && !newPw && !confirmCancelLock) {
+        confirmCancelLock = true;
+        setGenErr('确定取消「' + fo.name + '」的密码锁？里面的文件将恢复在主页/媒体/搜索里可见。再点一次「保存」确认取消。');
+        return false;
+      }
+      setGenErr('');
+      await folderApi('/folder/password', { id: fo.id, old: oldPw, new: newPw });
+      fo.locked = !!newPw;
+      fo.unlocked = !!newPw; // 刚设置/改完密码，本会话保持解锁
+      return newPw ? 'locked' : 'unlocked';
+    },
+  });
+  wirePwToggle();
+  var done = await genPromise;
+  if (!done) return;
+  renderAll();
+  toast(done === 'locked' ? '🔒 已上锁，本次登录内保持解锁' : '密码锁已取消');
 }
 async function unlockFolderFlow(fo) {
-  var pw = prompt('🔒「' + fo.name + '」已上锁，输入密码解锁（本次登录有效）', '');
-  if (pw === null) return false;
-  try {
-    var j = await folderApi('/folder/unlock', { id: fo.id, password: pw });
-    fo.unlocked = true;
-    // 服务端把该文件夹文件一并返回，合并进列表，不用刷新页面（上传选位置时不丢已选文件）
-    (j.files || []).forEach(function (nf) {
-      if (!FILES.some(function (x) { return x.id === nf.id; })) FILES.push(nf);
-    });
-    FILES.sort(function (a, b) { return b.created - a.created; });
-    renderAll();
-    toast('🔓 已解锁「' + fo.name + '」');
-    return true;
-  } catch (e) { toast(e.message); return false; }
+  var genPromise = showGen({
+    title: '🔒「' + fo.name + '」已上锁',
+    sub: '输入密码解锁，本次登录有效',
+    body: pwField('fp-unlock', '文件夹密码') +
+      '<div style="margin-bottom:4px">' + pwToggleHtml() + '</div>',
+    acts: [{ id: 'cancel', label: '取消' }, { id: 'ok', label: '解锁', primary: true }],
+    onAction: async function (id) {
+      if (id === 'cancel') return null;
+      var pw = genVal('fp-unlock');
+      if (!pw) { setGenErr('请输入密码'); return false; }
+      setGenErr('');
+      var j = await folderApi('/folder/unlock', { id: fo.id, password: pw });
+      fo.unlocked = true;
+      // 服务端把该文件夹文件一并返回，合并进列表，不用刷新页面（上传选位置时不丢已选文件）
+      (j.files || []).forEach(function (nf) {
+        if (!FILES.some(function (x) { return x.id === nf.id; })) FILES.push(nf);
+      });
+      FILES.sort(function (a, b) { return b.created - a.created; });
+      return 'ok';
+    },
+  });
+  wirePwToggle();
+  var done = await genPromise;
+  if (!done) return false;
+  renderAll();
+  toast('🔓 已解锁「' + fo.name + '」');
+  return true;
 }
 async function openFolder(fo) {
   if (fo.locked && !fo.unlocked) {
@@ -2701,6 +3035,7 @@ var posFiles = [];
 var posMoveFile = null;
 var posMoveFiles = null;
 var posSel = ''; // ''=根目录
+var posBusy = false;
 function renderPosList() {
   var items = [{ id: '', name: '未分类', sub: '不放进任何文件夹', ico: '📂' }]
     .concat(FOLDERS.map(function (fo) {
@@ -2739,10 +3074,12 @@ function closePosSheet() {
   posMode = ''; posFiles = []; posMoveFile = null; posMoveFiles = null;
 }
 document.getElementById('pos-cancel').addEventListener('click', function () {
+  if (posBusy) { toast('正在处理，等这一批完成'); return; }
   if (posMode === 'upload') toast('已取消上传');
   closePosSheet();
 });
 document.getElementById('pos-mask').addEventListener('click', function () {
+  if (posBusy) return;
   if (posMode === 'upload') toast('已取消上传');
   closePosSheet();
 });
@@ -2763,40 +3100,74 @@ document.getElementById('pos-new').addEventListener('click', async function () {
   var fo = await createFolderFlow();
   if (fo) { posSel = fo.id; renderPosList(); }
 });
+// 复制/剪切逐个执行：单个失败不中断其余；结束汇总成功/失败，失败的保持勾选可直接重试
+async function runCopyMove(mode, list, dest) {
+  var verb = mode === 'copy' ? '复制' : '剪切';
+  var okCount = 0, failed = [];
+  var okBtn = document.getElementById('pos-ok');
+  for (var i = 0; i < list.length; i++) {
+    okBtn.textContent = verb + '中 ' + (i + 1) + '/' + list.length + '…';
+    try {
+      if (mode === 'move') {
+        await folderApi('/move', { fileId: list[i].id, folder: dest });
+        list[i].folder = dest;
+      } else {
+        var cj = await folderApi('/copy', { fileId: list[i].id, folder: dest });
+        if (cj.file) FILES.push(cj.file);
+      }
+      okCount++;
+    } catch (e) {
+      failed.push({ file: list[i], error: e && e.message ? e.message : '操作失败' });
+    }
+  }
+  if (mode === 'copy') FILES.sort(function (a, b) { return b.created - a.created; });
+  closePosSheet();
+  // 保持勾选：成功的取消勾选，失败的留着（单文件操作时没有多选状态，不强行进入）
+  if (selectMode) {
+    if (failed.length) {
+      selected = {};
+      failed.forEach(function (x) { selected[x.file.id] = true; });
+      updateBatchBar();
+    } else {
+      exitSelect();
+    }
+  }
+  renderAll();
+  if (selectMode) { syncSelectDom(); updateBatchBar(); }
+  var fo = dest && folderById(dest);
+  var destName = fo ? '「' + fo.name + '」' : '未分类';
+  if (!failed.length) {
+    toast('已' + verb + ' ' + okCount + ' 个文件到' + destName);
+    return;
+  }
+  toast(verb + '完成：成功 ' + okCount + ' 个，失败 ' + failed.length + ' 个', 5200);
+  await showGen({
+    title: verb + '结果',
+    sub: '成功 ' + okCount + ' 个（已到' + destName + '），失败 ' + failed.length + ' 个。' +
+      (selectMode ? '失败的已保持勾选，处理好原因后可直接再点' + verb + '重试。' : '失败原因如下，处理好后可重新操作。'),
+    body: '<div class="gen-list">' + failed.slice(0, 30).map(function (x) {
+      return '<div class="gen-row"><span class="gn">❌ ' + esc(x.file.name) +
+        '<span class="ge">' + esc(x.error) + '</span></span></div>';
+    }).join('') + (failed.length > 30 ? '<div class="gen-row"><span class="gn">…还有 ' + (failed.length - 30) + ' 个失败</span></div>' : '') + '</div>',
+    acts: [{ id: 'ok', label: '知道了', primary: true }],
+  });
+}
 document.getElementById('pos-ok').addEventListener('click', async function () {
+  if (posBusy) return;
   if (posMode === 'upload') {
     var files = posFiles, target = posSel;
     closePosSheet();
     startUpload(files, target);
-  } else if (posMode === 'move' && (posMoveFile || posMoveFiles)) {
-    var list = posMoveFiles || [posMoveFile], dest = posSel, moved = 0;
-    for (var i = 0; i < list.length; i++) {
-      try {
-        await folderApi('/move', { fileId: list[i].id, folder: dest });
-        list[i].folder = dest; moved++;
-      } catch (e) { toast(e.message); break; }
+  } else if ((posMode === 'move' || posMode === 'copy') && (posMoveFile || posMoveFiles)) {
+    posBusy = true;
+    document.getElementById('pos-ok').disabled = true;
+    try {
+      await runCopyMove(posMode, posMoveFiles || [posMoveFile], posSel);
+    } finally {
+      posBusy = false;
+      var okBtn = document.getElementById('pos-ok');
+      okBtn.disabled = false;
     }
-    closePosSheet();
-    if (selectMode) exitSelect();
-    renderAll();
-    var fo = dest && folderById(dest);
-    toast('已剪切 ' + moved + ' 个文件' + (fo ? '到「' + fo.name + '」' : '到未分类'));
-  } else if (posMode === 'copy' && (posMoveFile || posMoveFiles)) {
-    var clist = posMoveFiles || [posMoveFile], cdest = posSel, copied = 0;
-    toast('正在复制，大文件稍等…');
-    for (var ci = 0; ci < clist.length; ci++) {
-      try {
-        var cj = await folderApi('/copy', { fileId: clist[ci].id, folder: cdest });
-        if (cj.file) FILES.push(cj.file);
-        copied++;
-      } catch (e) { toast(e.message); break; }
-    }
-    FILES.sort(function (a, b) { return b.created - a.created; });
-    closePosSheet();
-    if (selectMode) exitSelect();
-    renderAll();
-    var cfo = cdest && folderById(cdest);
-    if (copied) toast('已复制 ' + copied + ' 个文件' + (cfo ? '到「' + cfo.name + '」' : '到未分类'));
   }
 });
 document.addEventListener('click', function (e) {
@@ -3068,6 +3439,7 @@ function isDoc(f) {
 }
 function catMatch(f, cat) {
   if (cat === 'doc') return isDoc(f);
+  if (cat === 'other') return kind(f) !== 'image' && kind(f) !== 'video' && kind(f) !== 'audio' && !isDoc(f);
   return kind(f) === cat;
 }
 var listMode = '', listValue = '', listTitle = '';
@@ -3088,7 +3460,8 @@ function renderListView() {
     return false;
   });
   if (!list.length) {
-    box.innerHTML = '<div class="empty"><div class="big">📂</div>这里还没有文件</div>';
+    box.innerHTML = stateHtml('empty', '📂', '这里还没有文件',
+      listMode === 'fav' ? '点文件右上角的 ☆ 就能收藏到这里' : '上传对应类型的文件后会出现在这里');
     return;
   }
   var html = '<div class="month">共 ' + list.length + ' 个<span class="cnt">跨文件夹 · 点文件打开，··· 里可定位/打标签</span></div>';
@@ -3098,7 +3471,7 @@ function renderListView() {
 document.addEventListener('click', function (e) {
   var c = e.target.closest('[data-cat]');
   if (c) {
-    var names = { image: '🖼️ 图片', video: '🎬 视频', audio: '🎵 音乐', doc: '📄 文档' };
+    var names = { image: '🖼️ 图片', video: '🎬 视频', audio: '🎵 音乐', doc: '📄 文档', other: '📦 其他' };
     openList('cat', c.dataset.cat, names[c.dataset.cat] || '分类');
     return;
   }
@@ -3120,7 +3493,7 @@ function syncDupDelBtn() {
 }
 async function scanDedupe() {
   var box = document.getElementById('dup-result');
-  box.innerHTML = '<div class="info-card">正在扫描并计算内容哈希，文件多时稍等…</div>';
+  box.innerHTML = loadingHtml('正在扫描并计算内容哈希，文件多时稍等…');
   document.getElementById('dup-del').style.display = 'none';
   try {
     var j = await folderApi('/dedupe/scan', {});
@@ -3128,7 +3501,7 @@ async function scanDedupe() {
     var html = '<div class="info-card">扫描了 ' + j.scanned + ' 个文件' +
       (j.skippedLocked ? '（上锁文件夹里 ' + j.skippedLocked + ' 个未参与）' : '') +
       '，确认重复 ' + j.dupCount + ' 个，删掉可省 ' + fmtSize(j.reclaim) + '。</div>';
-    if (!j.groups.length) html += '<div class="empty"><div class="big">✨</div>没有内容完全相同的文件</div>';
+    if (!j.groups.length) html += stateHtml('empty', '✨', '没有内容完全相同的文件', '云盘很整齐，不用清理');
     html += j.groups.map(function (g) {
       return '<div class="dup-group"><div class="dup-head">' + g.files.length + ' 个相同文件 · 每个 ' + fmtSize(g.size) +
         ' <small>哈希 ' + esc(g.hash) + '…</small></div>' +
@@ -3144,7 +3517,7 @@ async function scanDedupe() {
     box.innerHTML = html;
     syncDupDelBtn();
   } catch (e) {
-    box.innerHTML = '<div class="info-card">扫描失败：' + esc(e.message) + '</div>';
+    box.innerHTML = errorStateHtml(e.message, 'dedupe');
   }
 }
 document.getElementById('dup-scan').addEventListener('click', scanDedupe);
@@ -3183,7 +3556,7 @@ function miniTile(f) {
 }
 function renderHome() {
   var act = publicFiles();
-  ['image','video','audio','doc'].forEach(function (c) {
+  ['image','video','audio','doc','other'].forEach(function (c) {
     var el = document.getElementById('cat-' + c + '-n');
     if (el) el.textContent = act.filter(function (f) { return catMatch(f, c); }).length + ' 个';
   });
@@ -3196,7 +3569,7 @@ function renderHome() {
   var favs = act.filter(function (f) { return f.fav; }).slice(0, 6);
   document.getElementById('home-fav').innerHTML = favs.length
     ? '<div class="recent-grid">' + favs.map(miniTile).join('') + '</div>'
-    : '<div class="empty" style="padding:18px 0">还没有收藏，点文件右上角的 ☆ 就能收藏</div>';
+    : stateHtml('empty', '⭐', '还没有收藏', '点文件右上角的 ☆ 就能收藏');
   var recent = act.slice(0, 6);
   var hr=document.getElementById('home-recent'); if(hr) hr.innerHTML = recent.length
     ? '<div class="recent-grid">' + recent.map(miniTile).join('') + '</div>'
@@ -3206,7 +3579,7 @@ function renderMedia() {
   var media = publicFiles().filter(function (f) { var k = kind(f); return k === 'image' || k === 'video'; });
   var box = document.getElementById('media-list');
   if (!media.length) {
-    box.innerHTML = '<div class="empty"><div class="big">🎞️</div>还没有图片和视频</div>';
+    box.innerHTML = stateHtml('empty', '🎞️', '还没有图片和视频', '点右下角 + 上传照片或视频');
     return;
   }
   var groups = [], cur = null;
@@ -3225,7 +3598,7 @@ function renderTrash() {
   var trash = trashFiles().filter(function (f) { var fo = f.folder && folderById(f.folder); return !(fo && fo.locked && !fo.unlocked); }).slice().sort(function (a, b) { return b.deleted - a.deleted; });
   var box = document.getElementById('trash-list');
   if (!trash.length) {
-    box.innerHTML = '<div class="empty"><div class="big">🗑️</div>回收站是空的</div>';
+    box.innerHTML = stateHtml('empty', '🗑️', '回收站是空的', '删除的文件会先放这里，可以恢复');
     return;
   }
   var old = trash.filter(function (f) { return Date.now() - f.deleted > 30 * 86400000; });
@@ -3255,11 +3628,18 @@ function renderTrash() {
   }).join('') + '</div>';
 }
 function renderAll() {
-  render();
-  renderHome();
-  renderMedia();
-  renderTrash();
-  renderListView();
+  var jobs = [
+    [render, 'list'], [renderHome, 'home-fav'], [renderMedia, 'media-list'],
+    [renderTrash, 'trash-list'], [renderListView, 'cat-list'],
+  ];
+  jobs.forEach(function (job) {
+    try { job[0](); }
+    catch (e) {
+      var box = document.getElementById(job[1]);
+      if (box) box.innerHTML = errorStateHtml(e && e.message ? e.message : '', 'render');
+    }
+  });
+  if (selectMode) syncSelectDom();
 }
 
 
@@ -3273,13 +3653,18 @@ function ctSplit(v) {
 }
 async function loadContacts() {
   if (ctLoaded) { renderContacts(); return; }
+  var box = document.getElementById('ct-list');
+  if (box) box.innerHTML = loadingHtml('正在加载联系人…');
   try {
     var r = await fetch('/contacts/list');
-    var j = await r.json();
+    var j = await r.json().catch(function () { return {}; });
+    if (!r.ok) throw new Error(j.error || '服务器出错（' + r.status + '）');
     CONTACTS = j.contacts || [];
     ctLoaded = true;
     renderContacts();
-  } catch (e) { toast('联系人加载失败，稍后再试'); }
+  } catch (e) {
+    if (box) box.innerHTML = errorStateHtml(e.message, 'contacts');
+  }
 }
 function renderContacts() {
   var kw = (document.getElementById('ct-search').value || '').trim().toLowerCase();
@@ -3289,10 +3674,10 @@ function renderContacts() {
   });
   var box = document.getElementById('ct-list');
   if (!CONTACTS.length) {
-    box.innerHTML = '<div class="info-card">还没有联系人。点上面「导入 .vcf」把通讯录导进来，或手动新增。</div>';
+    box.innerHTML = stateHtml('empty', '📇', '还没有联系人', '点上面「导入 .vcf」把通讯录导进来，或手动新增');
     return;
   }
-  if (!list.length) { box.innerHTML = '<div class="info-card">没有匹配的联系人。</div>'; return; }
+  if (!list.length) { box.innerHTML = stateHtml('no-result', '🔍', '没有匹配的联系人', '换个姓名、电话或邮箱关键词试试'); return; }
   box.innerHTML = '<div class="info-card" style="padding:10px 16px">共 ' + CONTACTS.length + ' 位联系人' +
     (kw ? '，匹配 ' + list.length + ' 位' : '') + '</div>' + list.map(function (c) {
     var lines = '';
@@ -3655,7 +4040,7 @@ async function vaultSetup() {
 async function vaultReset() {
   var pw = document.getElementById('vt-reset-pw').value;
   if (!pw) { toast('先输入云盘登录密码'); return; }
-  if (!confirm('最后确认：清空保管器全部旧记录？\n删除后无法恢复，只能重新设置主密码、重新录入。')) return;
+  if (!confirm('最后确认：清空保管器全部旧记录？\\n删除后无法恢复，只能重新设置主密码、重新录入。')) return;
   try {
     var r = await fetch('/vault/reset', {
       method: 'POST', headers: { 'content-type': 'application/json' },
@@ -4661,7 +5046,12 @@ function buildZip(entries: ZipEntry[]): Uint8Array {
   for (const c of all) { out.set(c, off); off += c.length; }
   return out;
 }
-function parseZip(data: Uint8Array): ZipEntry[] {
+type ZipMeta = {
+  rawName: string; base: string; method: number; crc: number;
+  compSize: number; rawSize: number; localOff: number;
+};
+// 只读中央目录：校验与 parseZip 完全一致（加密/ZIP64/数量/总大小），不解压数据
+function listZipMeta(data: Uint8Array): ZipMeta[] {
   if (data.length < 22) throw new Error("不是有效的 ZIP 文件");
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
   let eocd = -1;
@@ -4674,7 +5064,7 @@ function parseZip(data: Uint8Array): ZipEntry[] {
   if (count === 0xffff || cenOff === 0xffffffff) throw new Error("ZIP64 大文件暂不支持解压");
   if (count > ZIP_MAX_COUNT) throw new Error("压缩包里文件太多（超过 " + ZIP_MAX_COUNT + " 个），未解压");
   const dec = new TextDecoder();
-  const out: ZipEntry[] = [];
+  const out: ZipMeta[] = [];
   let p = cenOff;
   let totalOut = 0;
   for (let i = 0; i < count; i++) {
@@ -4693,28 +5083,53 @@ function parseZip(data: Uint8Array): ZipEntry[] {
     if (flags & 1) throw new Error("加密的 ZIP 暂不支持解压");
     if (compSize === 0xffffffff || rawSize === 0xffffffff) throw new Error("ZIP64 大文件暂不支持解压");
     // 防 zip slip：只取文件名部分，子目录拍平，.. / 绝对路径全部丢弃
-    const base = rawName.replace(/\\/g, "/").split("/").filter((s) => s && s !== "." && s !== "..").pop() || "";
+    const base = rawName.replace(/\\/g, "/").split("/").filter((x) => x && x !== "." && x !== "..").pop() || "";
     if (!base || rawName.endsWith("/") || rawName.startsWith("__MACOSX/")) continue;
     totalOut += rawSize;
     if (totalOut > ZIP_MAX_TOTAL) throw new Error("解压后总大小超过 200MB 上限，未解压");
-    if (localOff + 30 > data.length || dv.getUint32(localOff, true) !== 0x04034b50) throw new Error("ZIP 内容损坏");
-    const lNameLen = dv.getUint16(localOff + 26, true);
-    const lExtraLen = dv.getUint16(localOff + 28, true);
-    const start = localOff + 30 + lNameLen + lExtraLen;
-    const comp = data.subarray(start, start + compSize);
-    if (comp.length !== compSize) throw new Error("ZIP 内容损坏（截断）");
-    let raw: Uint8Array;
-    if (method === 0) raw = new Uint8Array(comp);
-    else if (method === 8) {
-      try { raw = new Uint8Array(inflateRawSync(comp, { maxOutputLength: ZIP_MAX_TOTAL })); }
-      catch { throw new Error("ZIP 解压失败（数据损坏或过大）"); }
-    } else throw new Error("ZIP 压缩方式不支持（method " + method + "）");
-    if (raw.length !== rawSize) throw new Error("ZIP 内容损坏（大小不符）");
-    if (crc32(raw) !== crc) throw new Error("ZIP 校验失败（文件损坏）");
-    out.push({ name: base.slice(0, 255), data: raw });
+    out.push({ rawName, base: base.slice(0, 255), method, crc, compSize, rawSize, localOff });
   }
   if (!out.length) throw new Error("压缩包里没有可解压的文件");
   return out;
+}
+function parseZip(data: Uint8Array): ZipEntry[] {
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const out: ZipEntry[] = [];
+  for (const m of listZipMeta(data)) {
+    if (m.localOff + 30 > data.length || dv.getUint32(m.localOff, true) !== 0x04034b50) throw new Error("ZIP 内容损坏");
+    const lNameLen = dv.getUint16(m.localOff + 26, true);
+    const lExtraLen = dv.getUint16(m.localOff + 28, true);
+    const start = m.localOff + 30 + lNameLen + lExtraLen;
+    const comp = data.subarray(start, start + m.compSize);
+    if (comp.length !== m.compSize) throw new Error("ZIP 内容损坏（截断）");
+    let raw: Uint8Array;
+    if (m.method === 0) raw = new Uint8Array(comp);
+    else if (m.method === 8) {
+      try { raw = new Uint8Array(inflateRawSync(comp, { maxOutputLength: ZIP_MAX_TOTAL })); }
+      catch { throw new Error("ZIP 解压失败（数据损坏或过大）"); }
+    } else throw new Error("ZIP 压缩方式不支持（method " + m.method + "）");
+    if (raw.length !== m.rawSize) throw new Error("ZIP 内容损坏（大小不符）");
+    if (crc32(raw) !== m.crc) throw new Error("ZIP 校验失败（文件损坏）");
+    out.push({ name: m.base, data: raw });
+  }
+  return out;
+}
+// ZIP 名称校验（与客户端同一规则）：传了 name 就必须合法，空名/只有 .zip/非法字符一律 400，
+// 不再静默换成默认名；没传 name（旧调用）才用默认名。
+function validateZipName(raw: unknown): { name: string } | { error: string } {
+  if (typeof raw !== "string") return { error: "压缩包名称不能为空" };
+  const n = raw.trim();
+  if (!n) return { error: "压缩包名称不能为空" };
+  if (n.length > 200) return { error: "名称太长（最多 200 字）" };
+  if (/[\\\/:*?"<>|]/.test(n) || /[\u0000-\u001f]/.test(n))
+    return { error: '名称不能包含 \\ / : * ? " < > | 这些字符' };
+  const stem = n.replace(/\.zip$/i, "").trim();
+  if (!stem) return { error: "压缩包名称不能为空（不能只有 .zip）" };
+  if (/^\.+$/.test(stem)) return { error: "压缩包名称不能只有点" };
+  return { name: stem + ".zip" };
+}
+function throwIfAborted(req: Request): void {
+  if (req.signal && req.signal.aborted) throw new Error("已取消");
 }
 function dedupeName(name: string, used: Set<string>): string {
   if (!used.has(name)) { used.add(name); return name; }
@@ -4731,7 +5146,12 @@ async function handleZipCreate(req: Request): Promise<Response> {
     fileIds?: string[]; folderId?: string; name?: string; destFolder?: string;
   };
   let rows: FileRow[] = [];
-  let zipName = (body.name ?? "").trim().slice(0, 200);
+  let zipName = "";
+  if (body.name !== undefined) {
+    const v = validateZipName(body.name);
+    if ("error" in v) return Response.json({ error: v.error }, { status: 400 });
+    zipName = v.name;
+  }
   let dest: string | null = null;
   if (body.folderId) {
     const folder = await getFolder(body.folderId.trim());
@@ -4773,11 +5193,17 @@ async function handleZipCreate(req: Request): Promise<Response> {
   const used = new Set<string>();
   const entries: ZipEntry[] = [];
   try {
-    for (const r of rows) entries.push({ name: dedupeName(r.name, used), data: await readFileBytes(r) });
+    for (const r of rows) {
+      throwIfAborted(req);
+      entries.push({ name: dedupeName(r.name, used), data: await readFileBytes(r) });
+    }
+    throwIfAborted(req);
     const zip = buildZip(entries);
+    throwIfAborted(req);
     const id = newId();
-    await putObject(id, zip, "application/zip");
     try {
+      await putObject(id, zip, "application/zip");
+      throwIfAborted(req);
       const ins = (await sql`
         INSERT INTO file_meta (id, name, mime, size, folder, parts)
         VALUES (${id}, ${zipName}, ${"application/zip"}, ${zip.length}, ${dest}, ${null})
@@ -4792,16 +5218,49 @@ async function handleZipCreate(req: Request): Promise<Response> {
     return Response.json({ error: "压缩失败：" + (e instanceof Error ? e.message : "稍后再试") }, { status: 500 });
   }
 }
+async function zipRowOrError(req: Request, fileId: string): Promise<{ row: FileRow } | { res: Response }> {
+  const row = await getFileRow(fileId.trim());
+  if (!row) return { res: Response.json({ error: "文件不存在" }, { status: 404 }) };
+  if (await fileLockedFor(req, row.id))
+    return { res: Response.json({ error: "这个文件在上锁文件夹里，先解锁再操作" }, { status: 403 }) };
+  if (!/\.zip$/i.test(row.name))
+    return { res: Response.json({ error: "只支持解压 ZIP，其他格式（rar/7z/tar 等）暂不支持" }, { status: 400 }) };
+  if (Number(row.size) > ZIP_MAX_TOTAL)
+    return { res: Response.json({ error: "压缩包超过 200MB 上限，未解压" }, { status: 400 }) };
+  return { row };
+}
+// 解压预览：只读目录不落盘，告诉前端包里有什么、多大、拍平/重名多少
+async function handleZipPreview(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { fileId?: string };
+  const got = await zipRowOrError(req, body.fileId ?? "");
+  if ("res" in got) return got.res;
+  const row = got.row;
+  let meta: ZipMeta[];
+  try {
+    meta = listZipMeta(await readFileBytes(row));
+  } catch (e) {
+    return Response.json({ error: e instanceof Error ? e.message : "读取压缩包失败" }, { status: 400 });
+  }
+  const seen = new Set<string>();
+  let duplicates = 0, flattened = 0, totalSize = 0;
+  for (const m of meta) {
+    if (seen.has(m.base)) duplicates++; else seen.add(m.base);
+    if (m.rawName.replace(/\\/g, "/").includes("/")) flattened++;
+    totalSize += m.rawSize;
+  }
+  const baseName = (row.name.replace(/\.zip$/i, "") || "解压文件").slice(0, 60);
+  const existing = await listFolders();
+  const folderName = dedupeName(baseName, new Set(existing.map((f) => f.name)));
+  return Response.json({
+    ok: true, count: meta.length, totalSize, flattened, duplicates, folderName,
+    entries: meta.map((m) => ({ name: m.base, path: m.rawName.slice(0, 255), size: m.rawSize })),
+  });
+}
 async function handleZipExtract(req: Request): Promise<Response> {
   const body = (await req.json().catch(() => ({}))) as { fileId?: string };
-  const row = await getFileRow((body.fileId ?? "").trim());
-  if (!row) return Response.json({ error: "文件不存在" }, { status: 404 });
-  if (await fileLockedFor(req, row.id))
-    return Response.json({ error: "这个文件在上锁文件夹里，先解锁再操作" }, { status: 403 });
-  if (!/\.zip$/i.test(row.name))
-    return Response.json({ error: "只支持解压 ZIP，其他格式（rar/7z/tar 等）暂不支持" }, { status: 400 });
-  if (Number(row.size) > ZIP_MAX_TOTAL)
-    return Response.json({ error: "压缩包超过 200MB 上限，未解压" }, { status: 400 });
+  const got = await zipRowOrError(req, body.fileId ?? "");
+  if ("res" in got) return got.res;
+  const row = got.row;
   let entries: ZipEntry[];
   try {
     entries = parseZip(await readFileBytes(row));
@@ -4818,6 +5277,7 @@ async function handleZipExtract(req: Request): Promise<Response> {
   const done: FileRow[] = [];
   try {
     for (const e of entries) {
+      throwIfAborted(req);
       const id = newId();
       const name = dedupeName(e.name, used);
       await putObject(id, e.data, mimeOf(name, null));
@@ -5513,6 +5973,7 @@ Bun.serve({
       if (req.method === "GET" && path.startsWith("/text/")) return await handleTextGet(req, path.slice(6));
       if (req.method === "POST" && path === "/text/save") return await handleTextSave(req);
       if (req.method === "POST" && path === "/zip/create") return await handleZipCreate(req);
+      if (req.method === "POST" && path === "/zip/preview") return await handleZipPreview(req);
       if (req.method === "POST" && path === "/zip/extract") return await handleZipExtract(req);
       if (req.method === "POST" && path === "/tags") return await handleTags(req);
       if (req.method === "POST" && path === "/dedupe/scan") return await handleDedupeScan(req);
